@@ -1012,7 +1012,7 @@ dependencies = [
 
 [[package]]
 name = "cross-notifier-calendar"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "cross-notifier-core"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -1066,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "cross-notifier-daemon"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -1112,7 +1112,7 @@ dependencies = [
 
 [[package]]
 name = "cross-notifier-server"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "anyhow",
  "axum",
