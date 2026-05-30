@@ -31,7 +31,7 @@ use tracing::info;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, StartCause, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 
 use app::AppEvent;
@@ -75,6 +75,11 @@ struct App {
 
     // Settings window
     settings: Option<settings::SettingsWindow>,
+    // Deadline at which the settings window wants its next egui frame
+    // (cursor blink, hover animations). `None` means "no timed repaint
+    // pending — wake on input only". Drives the event loop's WaitUntil so
+    // an open settings window doesn't busy-redraw a CPU core.
+    settings_repaint_at: Option<Instant>,
 
     // Connection tracking
     connections: ConnectionMap,
@@ -197,6 +202,7 @@ impl App {
             store,
             center: None,
             settings: None,
+            settings_repaint_at: None,
             connections,
             client_handles,
             core,
@@ -845,6 +851,7 @@ impl App {
         match &event {
             WindowEvent::CloseRequested => {
                 self.settings = None;
+                self.settings_repaint_at = None;
                 info!("Settings window closed");
             }
             WindowEvent::Resized(size) => {
@@ -858,7 +865,12 @@ impl App {
                 if let Some(gpu) = &self.gpu
                     && let Some(settings) = &mut self.settings
                 {
-                    settings.render(gpu);
+                    // egui tells us how long until it next needs a frame
+                    // (cursor blink, hover fades). Translate that into a
+                    // wake deadline so about_to_wait can WaitUntil rather
+                    // than redrawing continuously.
+                    let delay = settings.render(gpu);
+                    self.settings_repaint_at = Self::settings_repaint_deadline(delay);
                 }
                 // Check if settings window produced a result
                 let result = self.settings.as_mut().and_then(|s| s.take_result());
@@ -870,6 +882,7 @@ impl App {
                         settings::SettingsResult::Cancel => {}
                     }
                     self.settings = None;
+                    self.settings_repaint_at = None;
                     info!("Settings window closed");
                 }
             }
@@ -879,6 +892,20 @@ impl App {
                     self.needs_redraw = true;
                 }
             }
+        }
+    }
+
+    /// Translate egui's requested repaint delay into an absolute wake
+    /// deadline for the event loop. `Duration::ZERO` → repaint immediately
+    /// (deadline is now). A `MAX` / very large delay means "no animation
+    /// pending, wake on input"; we return `None` both to signal that and to
+    /// avoid the overflow panic of `Instant::now() + Duration::MAX`.
+    fn settings_repaint_deadline(delay: std::time::Duration) -> Option<Instant> {
+        const MAX_SCHEDULED: std::time::Duration = std::time::Duration::from_secs(3600);
+        if delay >= MAX_SCHEDULED {
+            None
+        } else {
+            Some(Instant::now() + delay)
         }
     }
 
@@ -1415,12 +1442,11 @@ impl ApplicationHandler<AppEvent> for App {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if !self.queue.is_empty() {
-            self.needs_redraw = true;
-        }
-
-        // Center needs continuous redraw during slide animation
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Center needs continuous redraw during its slide animation.
+        // (Popup hover-expand and dismiss animations self-sustain: each
+        // render_popup frame re-sets needs_redraw while a transition is in
+        // flight, and cursor events kick the first frame.)
         if let Some(center) = &self.center
             && center.is_animating()
         {
@@ -1437,10 +1463,44 @@ impl ApplicationHandler<AppEvent> for App {
             self.needs_redraw = false;
         }
 
-        // Settings window needs continuous redraws for egui cursor blink, etc.
-        if let Some(settings) = &self.settings {
-            settings.window.request_redraw();
+        // Decide how long to sleep. Default: block until the next OS event —
+        // no busy polling. Time-based work (popup auto-expiry, egui cursor
+        // blink) folds in a `WaitUntil` deadline so we wake exactly when
+        // needed instead of redrawing every frame.
+        let now = Instant::now();
+        let mut deadline: Option<Instant> = None;
+
+        // Popup auto-expiry: wake when the soonest card times out so
+        // render_popup can prune it. Already-due => redraw immediately.
+        if let Some(remaining) = self.queue.next_expiry_in() {
+            if remaining.is_zero() {
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            } else {
+                let at = now + remaining;
+                deadline = Some(deadline.map_or(at, |e| e.min(at)));
+            }
         }
+
+        // Settings (egui) timed repaints: text-cursor blink, hover fades.
+        // Due => redraw now; otherwise fold the deadline in.
+        if self.settings.is_some()
+            && let Some(at) = self.settings_repaint_at
+        {
+            if at <= now {
+                if let Some(settings) = &self.settings {
+                    settings.window.request_redraw();
+                }
+            } else {
+                deadline = Some(deadline.map_or(at, |e| e.min(at)));
+            }
+        }
+
+        event_loop.set_control_flow(match deadline {
+            Some(at) => ControlFlow::WaitUntil(at),
+            None => ControlFlow::Wait,
+        });
     }
 }
 

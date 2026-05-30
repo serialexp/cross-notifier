@@ -228,10 +228,27 @@ mod platform {
                     let reapply =
                         |variant: theme::Variant, has: bool, tray: &tray_icon::TrayIcon| {
                             let icon = load_icon(icon_bytes(variant, has));
-                            let _ = tray.set_icon(Some(icon));
+                            match tray.set_icon(Some(icon)) {
+                                Ok(()) => tracing::debug!(
+                                    "Tray icon set: variant={:?}, has_notifications={}",
+                                    variant,
+                                    has
+                                ),
+                                Err(e) => tracing::warn!("Tray set_icon failed: {}", e),
+                            }
                         };
 
-                    glib::idle_add_local(move || {
+                    // A *timeout* source (not an idle source): an idle
+                    // source returning ControlFlow::Continue is a busy-loop
+                    // — GTK re-dispatches it as fast as it can, pinning a
+                    // CPU core just to poll an almost-always-empty channel.
+                    // Polling at 5Hz instead keeps command latency
+                    // imperceptible (a settings-save tray update lands within
+                    // 200ms) while letting the thread actually sleep between
+                    // ticks. The theme re-detection has its own ~1.5s
+                    // throttle layered on top.
+                    const POLL_INTERVAL: Duration = Duration::from_millis(200);
+                    glib::timeout_add_local(POLL_INTERVAL, move || {
                         // Drain pending commands first so a settings-save
                         // takes effect on this tick.
                         while let Ok(cmd) = rx.try_recv() {
@@ -251,10 +268,21 @@ mod platform {
                                     notifications_item.set_text(label);
                                 }
                                 TrayCommand::ThemeOverride(style) => {
+                                    tracing::info!(
+                                        "Tray theme override command: {:?} (was {:?})",
+                                        style,
+                                        current_style
+                                    );
                                     if style != current_style {
                                         current_style = style;
                                         theme::invalidate_cache();
                                         let new_variant = resolve_variant(current_style);
+                                        tracing::info!(
+                                            "Tray theme override resolved: variant {:?} \
+                                             (was {:?})",
+                                            new_variant,
+                                            current_variant
+                                        );
                                         if new_variant != current_variant {
                                             current_variant = new_variant;
                                             reapply(current_variant, has_notifications, &tray);

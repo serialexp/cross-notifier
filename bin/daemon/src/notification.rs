@@ -219,6 +219,22 @@ impl NotificationQueue {
         &self.notifications
     }
 
+    /// Time until the soonest auto-expiry, or `None` if nothing will
+    /// auto-expire (all notifications are persistent or currently
+    /// expanded). Saturates at zero for already-due notifications.
+    ///
+    /// The event loop uses this to schedule a `WaitUntil` wake-up instead
+    /// of polling every frame while a popup is on screen.
+    pub fn next_expiry_in(&self) -> Option<std::time::Duration> {
+        let now = Utc::now();
+        self.notifications
+            .iter()
+            .filter(|n| !n.expanded) // expanded cards don't auto-expire
+            .filter_map(|n| n.expires_at)
+            .min()
+            .map(|expiry| (expiry - now).to_std().unwrap_or(std::time::Duration::ZERO))
+    }
+
     pub fn get_mut(&mut self, id: i64) -> Option<&mut Notification> {
         self.notifications.iter_mut().find(|n| n.id == id)
     }

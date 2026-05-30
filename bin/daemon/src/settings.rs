@@ -530,8 +530,13 @@ impl SettingsWindow {
         response.consumed
     }
 
-    /// Full egui render cycle.
-    pub fn render(&mut self, gpu: &GpuContext) {
+    /// Full egui render cycle. Returns egui's requested repaint delay for
+    /// the root viewport: `Duration::ZERO` means "repaint immediately",
+    /// `Duration::MAX` means "no repaint scheduled — wait for input". The
+    /// caller uses this to drive the winit `ControlFlow` instead of
+    /// redrawing every frame (which otherwise pins a CPU core while the
+    /// window is open, e.g. for the text-cursor blink timer).
+    pub fn render(&mut self, gpu: &GpuContext) -> std::time::Duration {
         self.sync_connection_status();
 
         let raw_input = self.egui_state.take_egui_input(&self.window);
@@ -547,6 +552,15 @@ impl SettingsWindow {
 
         self.state = state;
         self.result = result;
+
+        // How long until egui wants the next frame (cursor blink, hover
+        // animations, …). Default to "no scheduled repaint" if the root
+        // viewport is somehow absent.
+        let repaint_delay = full_output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(std::time::Duration::MAX);
 
         self.egui_state
             .handle_platform_output(&self.window, full_output.platform_output);
@@ -585,11 +599,12 @@ impl SettingsWindow {
             Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
                 self.surface
                     .resize(gpu, self.surface.size.0, self.surface.size.1);
-                return;
+                // The resize triggers a fresh redraw; repaint asap to recover.
+                return std::time::Duration::ZERO;
             }
             Err(e) => {
                 tracing::error!("Settings surface error: {}", e);
-                return;
+                return repaint_delay;
             }
         };
         let view = output
@@ -631,6 +646,8 @@ impl SettingsWindow {
         for id in &full_output.textures_delta.free {
             self.egui_renderer.free_texture(id);
         }
+
+        repaint_delay
     }
 
     pub fn take_result(&mut self) -> Option<SettingsResult> {
