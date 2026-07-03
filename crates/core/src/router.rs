@@ -110,6 +110,18 @@ async fn handle_notify(
         return (StatusCode::BAD_REQUEST, "title or message required").into_response();
     }
 
+    // An exclusive notification is resolved only by a client clicking one of
+    // its actions; with no actions it can never be resolved and would just
+    // hold the request open until `max_wait` elapses. `wait`/`max_wait` both
+    // auto-promote to exclusive, so reject all three when there are no actions.
+    if (n.exclusive || n.wait > 0 || n.max_wait > 0) && n.actions.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "exclusive (or wait/maxWait) requires at least one action",
+        )
+            .into_response();
+    }
+
     if !n.icon_href.is_empty() {
         match crate::icon::fetch_and_encode(&n.icon_href).await {
             Ok(b64) => {
@@ -648,7 +660,9 @@ mod push_integration_tests {
         let http = reqwest::Client::new();
 
         register(&h.base, &http, "tok", "x").await;
-        // Exclusive via `wait` — fires the skip-for-mobile branch.
+        // Exclusive via `wait` — fires the skip-for-mobile branch. Needs an
+        // action, otherwise the request is rejected (see
+        // exclusive_without_actions_is_rejected).
         let resp = http
             .post(format!("{}/notify", h.base))
             .bearer_auth(SECRET)
@@ -658,6 +672,7 @@ mod push_integration_tests {
                 "message": "m",
                 "wait": 1,
                 "maxWait": 1,
+                "actions": [{"label": "View", "url": "https://example.com"}],
             }))
             .send()
             .await
@@ -671,6 +686,48 @@ mod push_integration_tests {
             0,
             "exclusive notifications must not push to mobile",
         );
+    }
+
+    #[tokio::test]
+    async fn exclusive_without_actions_is_rejected() {
+        let h = spawn_harness().await;
+        let http = reqwest::Client::new();
+
+        // `exclusive`, `wait`, and `maxWait` all require at least one action.
+        for body in [
+            serde_json::json!({"source": "itest", "title": "t", "exclusive": true}),
+            serde_json::json!({"source": "itest", "title": "t", "wait": 5}),
+            serde_json::json!({"source": "itest", "title": "t", "maxWait": 5}),
+        ] {
+            let resp = http
+                .post(format!("{}/notify", h.base))
+                .bearer_auth(SECRET)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                HttpStatus::BAD_REQUEST,
+                "expected 400 for exclusive-without-actions: {body}",
+            );
+        }
+
+        // With an action, the same exclusive request is accepted.
+        let resp = http
+            .post(format!("{}/notify", h.base))
+            .bearer_auth(SECRET)
+            .json(&serde_json::json!({
+                "source": "itest",
+                "title": "t",
+                "exclusive": true,
+                "wait": 1,
+                "actions": [{"label": "View", "url": "https://example.com"}],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
     }
 
     #[tokio::test]

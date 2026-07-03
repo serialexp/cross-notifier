@@ -27,7 +27,6 @@ pub enum MessageType {
 /// Action sent from client to server when user clicks a notification action button.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
 pub struct ActionMessage {
     pub notification_id: String,
     pub action_index: usize,
@@ -73,7 +72,6 @@ pub struct ServerCalendarInfo {
 }
 
 impl Message {
-    #[allow(dead_code)]
     pub fn encode<T: Serialize>(msg_type: MessageType, data: &T) -> anyhow::Result<String> {
         let msg = Message {
             msg_type,
@@ -84,5 +82,45 @@ impl Message {
 
     pub fn decode(raw: &str) -> anyhow::Result<Self> {
         Ok(serde_json::from_str(raw)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_message_encodes_expected_envelope() {
+        let text = Message::encode(
+            MessageType::Action,
+            &ActionMessage {
+                notification_id: "abc-123".to_string(),
+                action_index: 2,
+            },
+        )
+        .unwrap();
+
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["type"], "action");
+        assert_eq!(value["data"]["notificationId"], "abc-123");
+        assert_eq!(value["data"]["actionIndex"], 2);
+    }
+
+    #[test]
+    fn action_message_roundtrips_through_decode() {
+        let text = Message::encode(
+            MessageType::Action,
+            &ActionMessage {
+                notification_id: "n1".to_string(),
+                action_index: 0,
+            },
+        )
+        .unwrap();
+
+        let msg = Message::decode(&text).unwrap();
+        assert_eq!(msg.msg_type, MessageType::Action);
+        let am: ActionMessage = serde_json::from_value(msg.data).unwrap();
+        assert_eq!(am.notification_id, "n1");
+        assert_eq!(am.action_index, 0);
     }
 }

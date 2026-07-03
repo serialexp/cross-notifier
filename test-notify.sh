@@ -194,9 +194,12 @@ send_notification() {
         duration=$(random_range 5 30)
     fi
 
-    # Random exclusive flag (less common)
+    # Random exclusive flag (less common). Only valid when the notification
+    # has at least one action — an exclusive notification is resolved by a
+    # client clicking an action, so the server rejects exclusive-without-actions
+    # with a 400. Skip the flag entirely when no actions were generated.
     local exclusive="false"
-    if (( RANDOM % 5 == 0 )); then
+    if [ -n "$actions" ] && (( RANDOM % 5 == 0 )); then
         exclusive="true"
     fi
 

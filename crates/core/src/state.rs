@@ -394,3 +394,98 @@ impl CoreState {
         );
     }
 }
+
+#[cfg(test)]
+mod action_resolution_tests {
+    use super::*;
+
+    fn exclusive_notif(id: &str) -> Notification {
+        Notification {
+            id: id.to_string(),
+            source: "test".to_string(),
+            title: "t".to_string(),
+            actions: vec![Action {
+                label: "Ack".to_string(),
+                // `open` actions resolve without a network call, so the test
+                // exercises the exclusive-resolution path without hitting HTTP.
+                open: true,
+                ..Default::default()
+            }],
+            exclusive: true,
+            wait: 5,
+            max_wait: 5,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_action_resolves_pending_and_broadcasts() {
+        let state = CoreState::new("secret");
+
+        // A connected client that should receive the Resolved broadcast.
+        let (sub, mut rx) = Subscriber::new("client-a");
+        state.add_subscriber(sub).await;
+
+        // Register an exclusive notification (as the POST /notify path does).
+        let mut watch_rx = state
+            .register_pending(exclusive_notif("notif-1"), Duration::from_secs(5))
+            .await;
+        assert_eq!(state.pending_count().await, 1);
+
+        // A client clicks its action — same call the WS handler makes.
+        state
+            .handle_action(
+                "client-a",
+                ActionMessage {
+                    notification_id: "notif-1".to_string(),
+                    action_index: 0,
+                },
+            )
+            .await;
+
+        // The pending POST observes the resolution…
+        watch_rx.changed().await.unwrap();
+        match &*watch_rx.borrow() {
+            PendingState::Resolved(r) => {
+                assert_eq!(r.notification_id, "notif-1");
+                assert_eq!(r.action_label, "Ack");
+                assert!(r.success);
+                assert_eq!(r.resolved_by, "client-a");
+            }
+            other => panic!("expected Resolved, got {other:?}"),
+        }
+
+        // …and every subscriber is told over the WS fan-out.
+        match rx.recv().await {
+            Some(OutboundMessage::Resolved(r)) => {
+                assert_eq!(r.notification_id, "notif-1");
+                assert!(r.success);
+            }
+            other => panic!("expected Resolved broadcast, got {other:?}"),
+        }
+
+        // Resolution removes it from the pending map.
+        assert_eq!(state.pending_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn action_for_unknown_notification_is_ignored() {
+        let state = CoreState::new("secret");
+        let (sub, mut rx) = Subscriber::new("client-a");
+        state.add_subscriber(sub).await;
+
+        state
+            .handle_action(
+                "client-a",
+                ActionMessage {
+                    notification_id: "does-not-exist".to_string(),
+                    action_index: 0,
+                },
+            )
+            .await;
+
+        // No broadcast, nothing pending.
+        assert_eq!(state.pending_count().await, 0);
+        assert!(rx.try_recv().is_err());
+    }
+}

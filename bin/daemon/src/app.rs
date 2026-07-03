@@ -51,6 +51,15 @@ pub enum AppEvent {
     /// Notification store changed externally (e.g. via HTTP endpoint).
     CenterDirty,
 
+    /// Result of a locally-executed popup action (non-exclusive, or exclusive
+    /// with no connected server). `success` dismisses the toast; failure marks
+    /// the action errored so the button reflects it.
+    PopupActionResult {
+        queue_id: i64,
+        action_idx: usize,
+        success: bool,
+    },
+
     /// Request to open the settings window.
     OpenSettings,
 
@@ -107,6 +116,15 @@ impl std::fmt::Debug for AppEvent {
             }
             Self::ToggleCenter => write!(f, "ToggleCenter"),
             Self::CenterDirty => write!(f, "CenterDirty"),
+            Self::PopupActionResult {
+                queue_id,
+                action_idx,
+                success,
+            } => write!(
+                f,
+                "PopupActionResult(id={}, action={}, success={})",
+                queue_id, action_idx, success
+            ),
             Self::OpenSettings => write!(f, "OpenSettings"),
             Self::ConfigChanged => write!(f, "ConfigChanged"),
             Self::ReconnectServer { url } => write!(f, "ReconnectServer({})", url),

@@ -39,6 +39,11 @@ paths:
         it or the `wait` window elapses, at which point the caller
         receives a pending response and should long-poll
         `/notify/{id}/wait`.
+
+        An exclusive notification is only ever resolved by a client
+        clicking one of its `actions`, so `exclusive` / `wait` / `maxWait`
+        require at least one action; a request that sets any of them with
+        an empty `actions` list is rejected with `400`.
       requestBody:
         required: true
         content:
@@ -325,7 +330,10 @@ components:
           description: Seconds before auto-dismiss on the client. 0/omitted = never.
         exclusive:
           type: boolean
-          description: Coordinates actions across all clients — first action wins.
+          description: |
+            Coordinates actions across all clients — first action wins.
+            Requires at least one entry in `actions`; otherwise the
+            request is rejected with `400`.
         wait:
           type: integer
           minimum: 0

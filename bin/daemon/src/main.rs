@@ -8,12 +8,10 @@ mod card;
 mod center;
 mod client;
 mod config;
-mod font;
 mod gpu;
 mod icon;
 mod notification;
 mod protocol;
-mod renderer;
 mod rules;
 mod server;
 mod settings;
@@ -21,6 +19,7 @@ mod sound;
 mod store;
 mod theme;
 mod tray;
+mod ui;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -39,17 +38,16 @@ use card::CARD_W;
 use config::Config;
 use cross_notifier_calendar::{CalendarHandleSlot, CalendarService};
 use cross_notifier_core::CoreState;
-use font::FontAtlas;
 use gpu::{GpuContext, WindowSurface};
 use notification::{NotificationPayload, NotificationQueue};
-use renderer::Renderer2D;
 use server::{ConnectionMap, ConnectionState};
 use store::SharedStore;
 use tray::TrayState;
+use ui::UiHost;
+use wgpu_gameui::DrawList;
 
 const NOTIFICATION_W: u32 = (CARD_W + card::PADDING * 2.0) as u32;
 const DEFAULT_PORT: u16 = 9876;
-const FONT_SIZE: f32 = 14.0;
 
 struct App {
     event_proxy: EventLoopProxy<AppEvent>,
@@ -60,8 +58,12 @@ struct App {
     window: Option<Arc<Window>>,
     gpu: Option<GpuContext>,
     popup_surface: Option<WindowSurface>,
-    renderer: Option<Renderer2D>,
-    font: Option<FontAtlas>,
+    // Shared gameui rendering host (one UiRenderer + glyph/image atlas for all
+    // windows) and the persistent per-window draw lists (cleared each frame so
+    // their text-measure caches stay warm; also used for hit-test measurement).
+    ui: Option<UiHost>,
+    popup_list: Option<DrawList>,
+    center_list: Option<DrawList>,
 
     // System tray
     tray: Option<TrayState>,
@@ -101,6 +103,10 @@ struct App {
 
     // Input state
     cursor_pos: (f64, f64),
+
+    // Popup hover state for the topmost card's buttons (recomputed each frame).
+    hovered_action: Option<usize>,
+    dismiss_hovered: bool,
 
     // Dismiss animation: remaining cards slide up to new positions
     dismiss_anim_start: Option<Instant>,
@@ -195,8 +201,9 @@ impl App {
             window: None,
             gpu: None,
             popup_surface: None,
-            renderer: None,
-            font: None,
+            ui: None,
+            popup_list: None,
+            center_list: None,
             tray: None,
             queue: NotificationQueue::new(),
             store,
@@ -211,6 +218,8 @@ impl App {
             _runtime: runtime,
             _config_watcher: config_watcher,
             cursor_pos: (0.0, 0.0),
+            hovered_action: None,
+            dismiss_hovered: false,
             dismiss_anim_start: None,
             expand_t: 0.0,
             last_frame_time: Instant::now(),
@@ -414,48 +423,182 @@ impl App {
         if self.queue.is_empty() {
             return;
         }
+        let (cx, cy) = self.cursor_pos;
 
-        let font = match &mut self.font {
-            Some(f) => f,
-            None => return,
+        enum ClickHit {
+            Dismiss(i64),
+            Action(i64, usize),
+            None,
+        }
+
+        // Only the topmost card is interactive.
+        let hit = {
+            let list = match &mut self.popup_list {
+                Some(l) => l,
+                None => return,
+            };
+            let first = &self.queue.visible()[0];
+            let id = first.id;
+            let x = card::PADDING;
+            let y = 0.0_f32;
+            let w = card::CARD_W;
+            let h = card::card_height_for(list, first, self.expand_t);
+
+            if first.payload.actions.is_empty() {
+                // No actions: a click anywhere on the card dismisses it.
+                if cx >= x as f64 && cx <= (x + w) as f64 && cy >= y as f64 && cy <= (y + h) as f64
+                {
+                    ClickHit::Dismiss(id)
+                } else {
+                    ClickHit::None
+                }
+            } else if card::dismiss_button_rect(first, x, y, w).is_some_and(|r| r.contains(cx, cy))
+            {
+                // Cards with actions dismiss only via their X button…
+                ClickHit::Dismiss(id)
+            } else if let Some((idx, _)) = card::action_button_rects(list, first, x, y, h)
+                .into_iter()
+                .find(|(_, r)| r.contains(cx, cy))
+            {
+                // …or fire an action button. A body click does nothing.
+                ClickHit::Action(id, idx)
+            } else {
+                ClickHit::None
+            }
         };
 
-        // Only the topmost card is clickable
-        let notifications = self.queue.visible();
-        let first = &notifications[0];
-        let has_icon = first.icon_bind_group.is_some();
-        let h = card::card_height(font, first.message(), has_icon, self.expand_t);
-
-        let (cx, cy) = self.cursor_pos;
-        let card_x = card::PADDING as f64;
-        let card_y = 0.0; // topmost card starts at y=0
-        let card_w = card::CARD_W as f64;
-
-        if cx >= card_x && cx <= card_x + card_w && cy >= card_y && cy <= card_y + h as f64 {
-            let id = first.id;
-            info!("Click-dismiss notification {}", id);
-            let had_more = self.queue.visible().len() > 1;
-            self.queue.dismiss(id);
-            self.expand_t = 0.0; // reset expand for new topmost
-            if had_more && !self.queue.is_empty() {
-                self.dismiss_anim_start = Some(Instant::now());
-            }
-            self.needs_redraw = true;
-            self.update_tray_icon();
+        match hit {
+            ClickHit::Dismiss(id) => self.dismiss_notification(id),
+            ClickHit::Action(id, idx) => self.handle_popup_action(id, idx),
+            ClickHit::None => {}
         }
     }
 
-    fn upload_icon(&mut self, notification_id: i64, image: image::RgbaImage) {
-        let (gpu, renderer) = match (&self.gpu, &self.renderer) {
-            (Some(g), Some(r)) => (g, r),
-            _ => return,
+    /// Remove a popup notification by id and refresh UI state.
+    fn dismiss_notification(&mut self, id: i64) {
+        let had_more = self.queue.visible().len() > 1;
+        if self.queue.dismiss(id).is_none() {
+            return;
+        }
+        // Reclaim the card's icon atlas slot (no-op if it had none).
+        if let Some(ui) = self.ui.as_mut() {
+            ui.unregister_image(&format!("popup-{id}"));
+        }
+        info!("Dismissed notification {}", id);
+        self.expand_t = 0.0; // reset expand for new topmost
+        self.hovered_action = None;
+        self.dismiss_hovered = false;
+        if had_more && !self.queue.is_empty() {
+            self.dismiss_anim_start = Some(Instant::now());
+        }
+        self.needs_redraw = true;
+        self.update_tray_icon();
+    }
+
+    /// Handle a click on a popup action button. For exclusive notifications
+    /// from a connected server, resolve server-side over the WebSocket;
+    /// otherwise execute the action locally (mirrors the Go `handleActionClick`).
+    fn handle_popup_action(&mut self, queue_id: i64, idx: usize) {
+        let (exclusive, server_id, server_label) = {
+            let n = match self.queue.get_mut(queue_id) {
+                Some(n) => n,
+                None => return,
+            };
+            if idx >= n.payload.actions.len() {
+                return;
+            }
+            if let Some(s) = n.action_states.get_mut(idx) {
+                *s = notification::ActionState::Loading;
+            }
+            (
+                n.payload.exclusive,
+                n.server_id.clone(),
+                n.server_label.clone(),
+            )
+        };
+        self.needs_redraw = true;
+
+        if exclusive
+            && !server_id.is_empty()
+            && let Some(handle) = self
+                .client_handles
+                .iter()
+                .find(|h| h.matches_label(&server_label))
+            && handle.try_send_action(&server_id, idx)
+        {
+            // Server executes the action and broadcasts `Resolved`, which the
+            // NotificationResolved handler turns into a dismissal.
+            info!(
+                "Sent action {} for exclusive notification {} to {}",
+                idx, server_id, server_label
+            );
+            return;
+        }
+
+        // Non-exclusive, or the originating server isn't connected: run locally.
+        self.run_popup_action_local(queue_id, idx);
+    }
+
+    /// Execute a popup action locally (open URL or HTTP request), off the main
+    /// thread. Reports completion via `AppEvent::PopupActionResult`.
+    fn run_popup_action_local(&mut self, queue_id: i64, idx: usize) {
+        let action = {
+            let n = match self.queue.get_mut(queue_id) {
+                Some(n) => n,
+                None => return,
+            };
+            match n.payload.actions.get(idx) {
+                Some(a) => a.clone(),
+                None => return,
+            }
         };
 
-        let bind_group = renderer.upload_texture(gpu, &image);
+        info!("Executing popup action '{}' locally", action.label);
 
+        if action.open {
+            let _ = open::that(&action.url);
+            self.dismiss_notification(queue_id);
+            return;
+        }
+        if action.url.is_empty() {
+            // Nothing to run; clear the in-flight state.
+            if let Some(n) = self.queue.get_mut(queue_id)
+                && let Some(s) = n.action_states.get_mut(idx)
+            {
+                *s = notification::ActionState::Idle;
+            }
+            self.needs_redraw = true;
+            return;
+        }
+
+        let url = action.url.clone();
+        let method = if action.method.is_empty() {
+            "GET".to_string()
+        } else {
+            action.method.clone()
+        };
+        let headers = action.headers.clone();
+        let body = action.body.clone();
+        let proxy = self.event_proxy.clone();
+
+        self._runtime.spawn(async move {
+            let success = send_http_action(url, method, headers, body).await.is_ok();
+            let _ = proxy.send_event(AppEvent::PopupActionResult {
+                queue_id,
+                action_idx: idx,
+                success,
+            });
+        });
+    }
+
+    fn upload_icon(&mut self, notification_id: i64, image: image::RgbaImage) {
+        // Register the decoded icon in the shared atlas under a stable key; the
+        // popup draw path resolves it by name via `DrawList::icon`.
+        if let Some(ui) = self.ui.as_mut() {
+            ui.register_image(&format!("popup-{notification_id}"), &image);
+        }
         if let Some(notification) = self.queue.get_mut(notification_id) {
             notification.icon = Some(image);
-            notification.icon_bind_group = Some(bind_group);
         }
     }
 
@@ -508,16 +651,11 @@ impl App {
             .create_surface(window.clone())
             .expect("Failed to create center surface");
 
-        // Set projection for center window
-        if let Some(renderer) = &self.renderer {
-            renderer.resize(gpu, surface.size.0, surface.size.1);
-        }
-
         let mut center = center::CenterState::new(window.clone(), surface);
 
-        // Load existing icons
-        if let (Some(gpu), Some(renderer)) = (&self.gpu, &self.renderer) {
-            center.ensure_icons(&self.store, gpu, renderer);
+        // Register existing stored-notification icons into the shared atlas.
+        if let Some(ui) = self.ui.as_mut() {
+            center.ensure_icons(&self.store, ui);
         }
 
         // Focus the window so Focused(false) fires on click-away
@@ -542,46 +680,34 @@ impl App {
     }
 
     fn render_center(&mut self) {
-        // Must take center out to avoid borrow conflicts with gpu/renderer/font/store
+        // Must take center out to avoid borrow conflicts with gpu/ui/list/store.
         let mut center = match self.center.take() {
             Some(c) => c,
             None => return,
         };
 
-        let gpu = match &self.gpu {
-            Some(g) => g,
-            None => {
+        let (gpu, ui, list) = match (&self.gpu, &mut self.ui, &mut self.center_list) {
+            (Some(g), Some(u), Some(l)) => (g, u, l),
+            _ => {
                 self.center = Some(center);
                 return;
             }
         };
-        let renderer = match &mut self.renderer {
-            Some(r) => r,
-            None => {
-                self.center = Some(center);
-                return;
-            }
-        };
-        let font = match &mut self.font {
-            Some(f) => f,
-            None => {
-                self.center = Some(center);
-                return;
-            }
-        };
-
-        // Set projection for center window dimensions
-        renderer.resize(gpu, center.surface.size.0, center.surface.size.1);
 
         // Delta time
         let now = Instant::now();
         let dt = (now - self.last_frame_time).as_secs_f32().min(0.1);
 
-        // Ensure icons are loaded
-        center.ensure_icons(&self.store, gpu, renderer);
-        center.prune_icons(&self.store);
+        // Keep the shared atlas in sync with the store, then build the frame.
+        center.ensure_icons(&self.store, ui);
+        center.prune_icons(&self.store, ui);
 
-        center.render(gpu, renderer, font, &self.store, dt);
+        let font = ui.font.clone();
+        list.clear();
+        center.build(list, &font, &self.store, dt);
+
+        let scale = center.window.scale_factor() as f32;
+        ui::render_surface(ui, gpu, &center.surface, scale, wgpu::Color::TRANSPARENT, list);
 
         // Check if fully closed
         if center.is_fully_closed() {
@@ -623,17 +749,27 @@ impl App {
         }
     }
 
+    /// Execute an action clicked in the notification center. Exclusive
+    /// notifications from a connected server resolve server-side (so the
+    /// server's long-poll completes and every client clears); everything else
+    /// runs locally. Mirrors the popup path in `handle_popup_action`.
     fn execute_action(&mut self, store_id: i64, action_idx: usize) {
-        let action = {
+        let (action, exclusive, server_id, server_label) = {
             let store = self.store.read().unwrap();
             let notif = match store.get(store_id) {
                 Some(n) => n,
                 None => return,
             };
-            match notif.payload.actions.get(action_idx) {
+            let action = match notif.payload.actions.get(action_idx) {
                 Some(a) => a.clone(),
                 None => return,
-            }
+            };
+            (
+                action,
+                notif.payload.exclusive,
+                notif.payload.id.clone(),
+                notif.server_label.clone(),
+            )
         };
 
         info!(
@@ -641,65 +777,58 @@ impl App {
             action.label, store_id
         );
 
+        // Exclusive + connected: resolve server-side. Running the action
+        // locally would leave the server's long-poll to time out instead.
+        if exclusive
+            && !server_id.is_empty()
+            && let Some(handle) = self
+                .client_handles
+                .iter()
+                .find(|h| h.matches_label(&server_label))
+            && handle.try_send_action(&server_id, action_idx)
+        {
+            info!(
+                "Sent center action {} for exclusive notification {} to {}",
+                action_idx, server_id, server_label
+            );
+            // The `Resolved` broadcast removes the stored copy.
+            return;
+        }
+
         if action.open {
-            // Open URL in browser
+            // Open URL in browser, then dismiss.
             let _ = open::that(&action.url);
-            // Dismiss after opening
             self.store.write().unwrap().remove(store_id);
             self.update_tray_icon();
-        } else if !action.url.is_empty() {
-            // HTTP request
-            let url = action.url.clone();
-            let method = if action.method.is_empty() {
-                "GET".to_string()
-            } else {
-                action.method.clone()
-            };
-            let headers = action.headers.clone();
-            let body = action.body.clone();
-            let store = self.store.clone();
-            let proxy = self.event_proxy.clone();
-
-            self._runtime.spawn(async move {
-                let client = reqwest::Client::new();
-                let mut req = match method.to_uppercase().as_str() {
-                    "POST" => client.post(&url),
-                    "PUT" => client.put(&url),
-                    "DELETE" => client.delete(&url),
-                    "PATCH" => client.patch(&url),
-                    _ => client.get(&url),
-                };
-                for (k, v) in &headers {
-                    req = req.header(k.as_str(), v.as_str());
-                }
-                if !body.is_empty() {
-                    req = req.body(body);
-                }
-
-                match req.send().await {
-                    Ok(resp) => {
-                        if resp.status().is_success() {
-                            // Remove on success
-                            store.write().unwrap().remove(store_id);
-                            let _ = proxy.send_event(AppEvent::CenterDirty);
-                        } else {
-                            tracing::warn!(
-                                "Action failed with status {} for notification {}",
-                                resp.status(),
-                                store_id
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "Action request failed for notification {}: {}",
-                            store_id,
-                            e
-                        );
-                    }
-                }
-            });
+            self.needs_redraw = true;
+            return;
         }
+        if action.url.is_empty() {
+            return;
+        }
+
+        let url = action.url.clone();
+        let method = if action.method.is_empty() {
+            "GET".to_string()
+        } else {
+            action.method.clone()
+        };
+        let headers = action.headers.clone();
+        let body = action.body.clone();
+        let store = self.store.clone();
+        let proxy = self.event_proxy.clone();
+
+        self._runtime.spawn(async move {
+            match send_http_action(url, method, headers, body).await {
+                Ok(()) => {
+                    store.write().unwrap().remove(store_id);
+                    let _ = proxy.send_event(AppEvent::CenterDirty);
+                }
+                Err(e) => {
+                    tracing::warn!("Action failed for notification {}: {}", store_id, e);
+                }
+            }
+        });
     }
 
     fn handle_popup_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
@@ -710,9 +839,6 @@ impl App {
             WindowEvent::Resized(size) => {
                 if let (Some(gpu), Some(surface)) = (&self.gpu, &mut self.popup_surface) {
                     surface.resize(gpu, size.width, size.height);
-                    if let Some(renderer) = &self.renderer {
-                        renderer.resize(gpu, size.width, size.height);
-                    }
                 }
                 self.needs_redraw = true;
             }
@@ -720,7 +846,10 @@ impl App {
                 self.render_popup();
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.cursor_pos = (position.x, position.y);
+                // Card geometry is in logical pixels; convert so hit-testing is
+                // correct on HiDPI (macOS) as well as scale-1 displays.
+                let scale = self.window.as_ref().map(|w| w.scale_factor()).unwrap_or(1.0);
+                self.cursor_pos = ui::logical_cursor((position.x, position.y), scale);
                 if !self.queue.is_empty() {
                     self.needs_redraw = true;
                 }
@@ -757,16 +886,12 @@ impl App {
             }
             WindowEvent::RedrawRequested => {
                 self.render_center();
-                // Restore popup projection after center render
-                if let (Some(gpu), Some(renderer), Some(surface)) =
-                    (&self.gpu, &self.renderer, &self.popup_surface)
-                {
-                    renderer.resize(gpu, surface.size.0, surface.size.1);
-                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(center) = &mut self.center {
-                    center.on_cursor_moved(position.x, position.y);
+                    let scale = center.window.scale_factor();
+                    let (lx, ly) = ui::logical_cursor((position.x, position.y), scale);
+                    center.on_cursor_moved(lx, ly);
                 }
                 self.needs_redraw = true;
             }
@@ -1042,48 +1167,43 @@ impl App {
     }
 
     fn render_popup(&mut self) {
-        let (gpu, surface) = match (&self.gpu, &self.popup_surface) {
-            (Some(g), Some(s)) => (g, s),
-            _ => return,
-        };
-        let renderer = match &mut self.renderer {
-            Some(r) => r,
-            None => return,
-        };
-        let font = match &mut self.font {
-            Some(f) => f,
-            None => return,
-        };
+        if self.gpu.is_none()
+            || self.popup_surface.is_none()
+            || self.ui.is_none()
+            || self.popup_list.is_none()
+        {
+            return;
+        }
+        // Cheap clone of the shared font handle so the draw loop doesn't borrow
+        // `self.ui` while `self.popup_list` is borrowed for measurement.
+        let font = self.ui.as_ref().unwrap().font.clone();
 
         // Delta time for animations
         let now = Instant::now();
         let dt = (now - self.last_frame_time).as_secs_f32().min(0.1);
         self.last_frame_time = now;
 
+        let (cx, cy) = self.cursor_pos;
+
         // Hover-expand animation: compute hover, animate expand_t, sync expanded flag
         let topmost_hovered;
         if !self.queue.is_empty() {
-            // Extract data from topmost to avoid holding borrow on queue
+            let list = self.popup_list.as_mut().unwrap();
             let (first_id, message, has_icon) = {
                 let first = &self.queue.visible()[0];
-                (
-                    first.id,
-                    first.message().to_string(),
-                    first.icon_bind_group.is_some(),
-                )
+                (first.id, first.message().to_string(), first.icon.is_some())
             };
 
             // Smoothstep easing for expand animation
             let eased_t = self.expand_t * self.expand_t * (3.0 - 2.0 * self.expand_t);
-            let h = card::card_height(font, &message, has_icon, eased_t);
-            let (cx, cy) = self.cursor_pos;
+            let h = card::card_height(list, &message, has_icon, eased_t);
             topmost_hovered = cx >= card::PADDING as f64
                 && cx <= (card::PADDING + card::CARD_W) as f64
                 && cy >= 0.0
                 && cy <= h as f64;
 
             // Animate expand_t towards target
-            let overflows = card::message_overflows(font, &message, has_icon);
+            let overflows = card::message_overflows(list, &message, has_icon);
             let expand_target = if topmost_hovered && overflows {
                 1.0
             } else {
@@ -1098,6 +1218,33 @@ impl App {
                 self.needs_redraw = true;
             }
 
+            // Hover state for the topmost card's action + dismiss (X) buttons,
+            // so draw_card can highlight whichever the cursor is over.
+            let mut hovered_action = None;
+            let mut dismiss_hovered = false;
+            {
+                let first = &self.queue.visible()[0];
+                if !first.payload.actions.is_empty() {
+                    let card_h = card::card_height_for(list, first, eased_t);
+                    if card::dismiss_button_rect(first, card::PADDING, 0.0, card::CARD_W)
+                        .is_some_and(|r| r.contains(cx, cy))
+                    {
+                        dismiss_hovered = true;
+                    } else if let Some((idx, _)) =
+                        card::action_button_rects(list, first, card::PADDING, 0.0, card_h)
+                            .into_iter()
+                            .find(|(_, r)| r.contains(cx, cy))
+                    {
+                        hovered_action = Some(idx);
+                    }
+                }
+            }
+            if self.hovered_action != hovered_action || self.dismiss_hovered != dismiss_hovered {
+                self.needs_redraw = true;
+            }
+            self.hovered_action = hovered_action;
+            self.dismiss_hovered = dismiss_hovered;
+
             // Sync expanded flag so is_expired() respects hover-expand
             if let Some(n) = self.queue.get_mut(first_id) {
                 n.expanded = self.expand_t > 0.0;
@@ -1105,14 +1252,20 @@ impl App {
         } else {
             topmost_hovered = false;
             self.expand_t = 0.0;
+            self.hovered_action = None;
+            self.dismiss_hovered = false;
         }
 
         // Prune expired notifications (respects expanded flag set above)
         let had_notifications = !self.queue.is_empty();
         let expired = self.queue.prune_expired();
-        // Move store-on-expire entries into the center *before* refreshing
-        // the tray, so the dot reflects the post-prune store count.
+        // Reclaim atlas slots for expired cards, and move store-on-expire
+        // entries into the center *before* refreshing the tray so the dot
+        // reflects the post-prune store count.
         for expired_notif in &expired {
+            if let Some(ui) = self.ui.as_mut() {
+                ui.unregister_image(&format!("popup-{}", expired_notif.id));
+            }
             if expired_notif.payload.store_on_expire {
                 self.store.write().unwrap().add(
                     expired_notif.payload.clone(),
@@ -1125,8 +1278,7 @@ impl App {
                 self.dismiss_anim_start = Some(Instant::now());
             }
             // Inlined update_tray_icon — `self.update_tray_icon()` would
-            // conflict with the &mut self.renderer borrow held by the
-            // surrounding render path.
+            // conflict with the field borrows held by the render path.
             if let Some(tray) = &self.tray {
                 let store_count = self.store.read().unwrap().count();
                 tray.set_has_notifications(store_count > 0);
@@ -1144,49 +1296,8 @@ impl App {
 
         // Eased expand_t for rendering
         let eased_expand = self.expand_t * self.expand_t * (3.0 - 2.0 * self.expand_t);
-
-        // Collect notification refs for sizing
-        let notification_refs: Vec<&notification::Notification> = self
-            .queue
-            .visible()
-            .iter()
-            .take(card::MAX_VISIBLE)
-            .collect();
-
-        // Resize window to fit content
-        let target_h = card::total_height(font, &notification_refs, eased_expand);
-        if let Some(window) = &self.window {
-            let current = window.inner_size();
-            let target_h_u32 = target_h.ceil() as u32;
-            if current.height != target_h_u32 || current.width != NOTIFICATION_W {
-                let _ = window.request_inner_size(LogicalSize::new(NOTIFICATION_W, target_h_u32));
-            }
-        }
-
-        // Ensure font atlas texture is up-to-date
-        font.ensure_gpu_texture(gpu, renderer);
-
-        let output = match surface.surface.get_current_texture() {
-            Ok(t) => t,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                // Reconfigure on next resize; about_to_wait will schedule a redraw
-                return;
-            }
-            Err(e) => {
-                tracing::error!("Surface error: {}", e);
-                return;
-            }
-        };
-
-        let view = output
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-
-        renderer.begin_frame();
-
-        let notifications = self.queue.visible();
-        let count = notifications.len().min(card::MAX_VISIBLE);
-        let atlas_bind_group = font.bind_group().cloned();
+        let hovered_action = self.hovered_action;
+        let dismiss_hovered = self.dismiss_hovered;
 
         // Dismiss animation progress (0.0 = just dismissed, 1.0 = settled)
         const DISMISS_DURATION: f32 = 0.2; // seconds
@@ -1203,16 +1314,39 @@ impl App {
         } else {
             1.0
         };
-
-        // During animation, keep redrawing
         if anim_t < 1.0 {
             self.needs_redraw = true;
         }
 
-        // Draw cards back-to-front so front cards cover back cards
+        // ---- Build the frame's draw list ----
+        let list = self.popup_list.as_mut().unwrap();
+        list.clear();
+
+        let count = self.queue.visible().len().min(card::MAX_VISIBLE);
+
+        // Resize window to fit content.
+        {
+            let refs: Vec<&notification::Notification> = self
+                .queue
+                .visible()
+                .iter()
+                .take(card::MAX_VISIBLE)
+                .collect();
+            let target_h = card::total_height(list, &refs, eased_expand);
+            if let Some(window) = &self.window {
+                let current = window.inner_size();
+                let target_h_u32 = target_h.ceil() as u32;
+                if current.height != target_h_u32 || current.width != NOTIFICATION_W {
+                    let _ =
+                        window.request_inner_size(LogicalSize::new(NOTIFICATION_W, target_h_u32));
+                }
+            }
+        }
+
+        // Draw cards back-to-front so front cards cover back cards.
         for ri in 0..count {
             let i = count - 1 - ri;
-            let notification = &notifications[i];
+            let notif = &self.queue.visible()[i];
             let hovered = i == 0 && topmost_hovered;
 
             // During animation, cards slide from old position (index+1) to new (index)
@@ -1222,36 +1356,66 @@ impl App {
             // Only topmost card expands
             let card_expand_t = if i == 0 { eased_expand } else { 0.0 };
 
-            let mut text_verts = Vec::new();
-            let mut text_indices = Vec::new();
+            let key = notif.icon.is_some().then(|| format!("popup-{}", notif.id));
 
             card::draw_card(
-                renderer,
-                font,
+                list,
+                &font,
                 card::PADDING,
                 y,
                 card::CARD_W,
-                notification,
+                notif,
+                key.as_deref(),
                 i,
                 anim_t,
                 hovered,
                 card_expand_t,
-                &mut text_verts,
-                &mut text_indices,
+                if i == 0 { hovered_action } else { None },
+                i == 0 && dismiss_hovered,
             );
-
-            // Submit this card's text right after its background
-            if !text_verts.is_empty() {
-                renderer.draw_text_batch(
-                    &text_verts,
-                    &text_indices,
-                    atlas_bind_group.as_ref().unwrap(),
-                );
-            }
         }
 
-        renderer.render(gpu, &view, atlas_bind_group.as_ref());
-        output.present();
+        // ---- Present (transparent clear so the toast floats over the desktop) ----
+        let scale = self
+            .window
+            .as_ref()
+            .map(|w| w.scale_factor() as f32)
+            .unwrap_or(1.0);
+        let gpu = self.gpu.as_ref().unwrap();
+        let surface = self.popup_surface.as_ref().unwrap();
+        let ui = self.ui.as_mut().unwrap();
+        let list = self.popup_list.as_ref().unwrap();
+        ui::render_surface(ui, gpu, surface, scale, wgpu::Color::TRANSPARENT, list);
+    }
+}
+
+/// Perform an action's HTTP request off the main thread. Returns `Ok(())` on a
+/// 2xx response. Shared by the popup and center action paths.
+async fn send_http_action(
+    url: String,
+    method: String,
+    headers: std::collections::HashMap<String, String>,
+    body: String,
+) -> anyhow::Result<()> {
+    let client = reqwest::Client::new();
+    let mut req = match method.to_uppercase().as_str() {
+        "POST" => client.post(&url),
+        "PUT" => client.put(&url),
+        "DELETE" => client.delete(&url),
+        "PATCH" => client.patch(&url),
+        _ => client.get(&url),
+    };
+    for (k, v) in &headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if !body.is_empty() {
+        req = req.body(body);
+    }
+    let resp = req.send().await?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        anyhow::bail!("action returned status {}", resp.status())
     }
 }
 
@@ -1270,18 +1434,20 @@ impl ApplicationHandler<AppEvent> for App {
         let window = self.create_notification_window(event_loop);
         let (gpu, popup_surface) =
             pollster::block_on(GpuContext::new(window.clone())).expect("Failed to initialize GPU");
-        let renderer = Renderer2D::new(&gpu);
-        let mut font = FontAtlas::new(FONT_SIZE);
-        font.ensure_gpu_texture(&gpu, &renderer);
 
-        // Set initial projection for popup window
-        renderer.resize(&gpu, popup_surface.size.0, popup_surface.size.1);
+        // One shared gameui host serves all windows (all surfaces share the
+        // format picked once in GpuContext::new), plus a persistent draw list
+        // per window.
+        let ui = UiHost::new(&gpu);
+        let popup_list = ui.new_draw_list();
+        let center_list = ui.new_draw_list();
 
         self.window = Some(window);
         self.gpu = Some(gpu);
         self.popup_surface = Some(popup_surface);
-        self.renderer = Some(renderer);
-        self.font = Some(font);
+        self.ui = Some(ui);
+        self.popup_list = Some(popup_list);
+        self.center_list = Some(center_list);
 
         info!("Renderer initialized, listening on port {}", self.port);
     }
@@ -1374,6 +1540,33 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                     self.needs_redraw = true;
                     self.update_tray_icon();
+                }
+                // Also clear any stored (center) copy so a center-resolved
+                // exclusive notification disappears there too.
+                if self
+                    .store
+                    .write()
+                    .unwrap()
+                    .remove_by_server_id(&resolved.notification_id)
+                {
+                    self.update_tray_icon();
+                    if let Some(center) = &self.center {
+                        center.window.request_redraw();
+                    }
+                }
+            }
+            AppEvent::PopupActionResult {
+                queue_id,
+                action_idx,
+                success,
+            } => {
+                if success {
+                    self.dismiss_notification(queue_id);
+                } else if let Some(n) = self.queue.get_mut(queue_id) {
+                    if let Some(s) = n.action_states.get_mut(action_idx) {
+                        *s = notification::ActionState::Error;
+                    }
+                    self.needs_redraw = true;
                 }
             }
             AppEvent::NotificationExpired(expired) => {

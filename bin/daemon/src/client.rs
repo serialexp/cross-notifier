@@ -2,16 +2,21 @@
 // Connects to a remote notification server, authenticates via Bearer token,
 // and forwards notifications to the main thread via EventLoopProxy.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite;
 use tracing::{error, info, warn};
 use winit::event_loop::EventLoopProxy;
 
 use crate::app::AppEvent;
 use crate::notification::NotificationPayload;
-use crate::protocol::{ExpiredMessage, Message, MessageType, ResolvedMessage, ServerInfoMessage};
+use crate::protocol::{
+    ActionMessage, ExpiredMessage, Message, MessageType, ResolvedMessage, ServerInfoMessage,
+};
 
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -28,27 +33,66 @@ pub fn spawn_client(
     event_proxy: EventLoopProxy<AppEvent>,
 ) -> ClientHandle {
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let (action_tx, action_rx) = mpsc::unbounded_channel();
+    let connected = Arc::new(AtomicBool::new(false));
 
     let handle = tokio::spawn(client_loop(
         url,
         secret,
         client_name,
-        server_label,
+        server_label.clone(),
         event_proxy,
         shutdown_rx,
+        action_rx,
+        connected.clone(),
     ));
 
     ClientHandle {
+        server_label,
+        action_tx,
+        connected,
         _shutdown: shutdown_tx,
         _task: handle,
     }
 }
 
 pub struct ClientHandle {
+    /// Label of the server this handle talks to (used to route actions back).
+    server_label: String,
+    /// Sends action resolutions to the client task, which writes them to the
+    /// live WebSocket sink.
+    action_tx: mpsc::UnboundedSender<ActionMessage>,
+    /// Whether the underlying WebSocket is currently connected. Callers gate
+    /// `try_send_action` on this so they can fall back to local execution.
+    connected: Arc<AtomicBool>,
     _shutdown: tokio::sync::oneshot::Sender<()>,
     _task: tokio::task::JoinHandle<()>,
 }
 
+impl ClientHandle {
+    /// True if this handle talks to the server with the given label.
+    pub fn matches_label(&self, label: &str) -> bool {
+        self.server_label == label
+    }
+
+    /// Attempts to resolve an exclusive notification server-side by sending an
+    /// `ActionMessage` over the live WebSocket. Returns `false` when the client
+    /// is not currently connected, in which case the caller should execute the
+    /// action locally instead (mirrors the Go daemon's `SendAction` fallback).
+    pub fn try_send_action(&self, notification_id: &str, action_index: usize) -> bool {
+        if !self.connected.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.action_tx
+            .send(ActionMessage {
+                notification_id: notification_id.to_string(),
+                action_index,
+            })
+            .is_ok()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn client_loop(
     url: String,
     secret: String,
@@ -56,6 +100,8 @@ async fn client_loop(
     server_label: String,
     event_proxy: EventLoopProxy<AppEvent>,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
+    mut action_rx: mpsc::UnboundedReceiver<ActionMessage>,
+    connected: Arc<AtomicBool>,
 ) {
     let mut backoff = MIN_BACKOFF;
     let mut was_connected = false;
@@ -66,26 +112,38 @@ async fn client_loop(
             return;
         }
 
-        let err_msg: Option<String> =
-            match connect_and_run(&url, &secret, &client_name, &server_label, &event_proxy).await {
-                Ok(()) => {
-                    info!("Disconnected from {}", server_label);
-                    backoff = MIN_BACKOFF;
-                    // Clean disconnect (server closed, shutdown, etc.) — no error to surface.
-                    None
+        let err_msg: Option<String> = match connect_and_run(
+            &url,
+            &secret,
+            &client_name,
+            &server_label,
+            &event_proxy,
+            &mut action_rx,
+            &connected,
+        )
+        .await
+        {
+            Ok(()) => {
+                info!("Disconnected from {}", server_label);
+                backoff = MIN_BACKOFF;
+                // Clean disconnect (server closed, shutdown, etc.) — no error to surface.
+                None
+            }
+            Err(e) => {
+                let formatted = format!("{:#}", e);
+                if was_connected {
+                    tokio::time::sleep(GRACE_PERIOD).await;
+                    warn!("Connection to {} lost: {}", server_label, formatted);
+                } else {
+                    warn!("Failed to connect to {}: {}", server_label, formatted);
                 }
-                Err(e) => {
-                    let formatted = format!("{:#}", e);
-                    if was_connected {
-                        tokio::time::sleep(GRACE_PERIOD).await;
-                        warn!("Connection to {} lost: {}", server_label, formatted);
-                    } else {
-                        warn!("Failed to connect to {}: {}", server_label, formatted);
-                    }
-                    Some(formatted)
-                }
-            };
+                Some(formatted)
+            }
+        };
 
+        // Mark disconnected so queued actions fall back to local execution
+        // until we reconnect.
+        connected.store(false, Ordering::Relaxed);
         was_connected = true;
         let _ = event_proxy.send_event(AppEvent::ConnectionStatus {
             server_url: url.clone(),
@@ -111,6 +169,8 @@ async fn connect_and_run(
     client_name: &str,
     server_label: &str,
     event_proxy: &EventLoopProxy<AppEvent>,
+    action_rx: &mut mpsc::UnboundedReceiver<ActionMessage>,
+    connected: &AtomicBool,
 ) -> anyhow::Result<()> {
     let server_url = url.to_string();
     // Parse the URL so we can derive the Host header. tungstenite fills in
@@ -146,6 +206,7 @@ async fn connect_and_run(
     let (mut write, mut read) = ws_stream.split();
 
     info!("Connected to {}", server_label);
+    connected.store(true, Ordering::Relaxed);
     let _ = event_proxy.send_event(AppEvent::ConnectionStatus {
         server_url: url.to_string(),
         connected: true,
@@ -177,6 +238,20 @@ async fn connect_and_run(
             _ = ping_interval.tick() => {
                 if let Err(e) = write.send(tungstenite::Message::Ping(vec![].into())).await {
                     return Err(e.into());
+                }
+            }
+            action = action_rx.recv() => {
+                match action {
+                    Some(am) => match Message::encode(MessageType::Action, &am) {
+                        Ok(text) => {
+                            if let Err(e) = write.send(tungstenite::Message::Text(text.into())).await {
+                                return Err(e.into());
+                            }
+                        }
+                        Err(e) => warn!("Failed to encode action for {}: {}", server_label, e),
+                    },
+                    // All senders dropped — the app is tearing this client down.
+                    None => return Ok(()),
                 }
             }
         }

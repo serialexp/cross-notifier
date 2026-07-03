@@ -1,8 +1,6 @@
 // Notification data model matching the Go daemon's JSON protocol.
 // Handles notification lifecycle: creation, expiry, dismissal.
 
-use std::sync::Arc;
-
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -95,11 +93,9 @@ pub struct Notification {
     /// Original payload.
     pub payload: NotificationPayload,
 
-    /// Decoded icon image (if any, before GPU upload).
+    /// Decoded icon image. Present iff the notification has an icon; also the
+    /// signal that an atlas image is registered under key `popup-{id}`.
     pub icon: Option<image::RgbaImage>,
-
-    /// GPU bind group for the icon texture (set after upload).
-    pub icon_bind_group: Option<Arc<wgpu::BindGroup>>,
 
     pub created_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
@@ -136,7 +132,6 @@ impl Notification {
             server_label,
             payload,
             icon: None,
-            icon_bind_group: None,
             created_at: now,
             expires_at,
             expanded: false,
