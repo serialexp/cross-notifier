@@ -45,16 +45,8 @@ rodio = "0.20"
 tray-icon = "0.19"
 muda = "0.16"
 
-# File dialogs (Phase 3, but declare now)
+# File dialogs (settings: sound + calendar file pickers)
 rfd = "0.15"
-
-# egui for settings UI
-egui = "0.31"
-egui-wgpu = "0.31"
-egui-winit = { version = "0.31", default-features = false, features = ["clipboard", "links"] }
-
-# Font rendering
-fontdue = "0.9"
 
 # Config & platform
 dirs = "6"

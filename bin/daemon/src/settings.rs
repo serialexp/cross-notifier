@@ -1,13 +1,26 @@
-// Settings window using egui for form rendering.
-// Separate egui rendering pipeline from the custom wgpu Renderer2D used by popup/center.
+// Settings window rendered with the shared wgpu-gameui immediate-mode UI.
+//
+// Unlike the popup/center windows (which build a single `DrawList`), the
+// settings form uses a `LayerStack` so dropdown option lists can float in a
+// popup layer above the scrolled content. It owns its own `UiState` (focus /
+// scroll / dropdown / text-edit state), `InputState` (fed from winit events in
+// `main.rs`), and a compact `Theme`; the GPU renderer + glyph/image atlas are
+// shared via the app's `UiHost`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes};
+
+use wgpu_gameui::{
+    ClickTracker, DragTracker, FocusId, InputState, LayerStack, ManualNav, StyleResolver, Theme,
+    UiContext, UiState,
+};
 
 use crate::app::AppEvent;
 use crate::autostart;
@@ -17,6 +30,7 @@ use crate::config::{
 use crate::gpu::{GpuContext, WindowSurface};
 use crate::server::{ConnectionMap, ConnectionState};
 use crate::sound;
+use crate::ui::UiHost;
 use cross_notifier_calendar::{
     KIND_CALDAV, KIND_ICS_FILE, KIND_ICS_URL, fingerprint as calendar_fingerprint, strip_auth,
 };
@@ -25,11 +39,57 @@ use cross_notifier_calendar::{
 
 const STATUS_OPTIONS: &[&str] = &["Any Status", "info", "success", "warning", "error"];
 const ACTION_OPTIONS: &[&str] = &["Normal", "Silent", "Dismiss"];
+const TRAY_OPTIONS: &[&str] = &["Auto", "For light panel", "For dark panel"];
 
 fn sound_options() -> Vec<String> {
     let mut opts = vec!["No Sound".to_string()];
     opts.extend(sound::builtin_sounds().iter().map(|s| s.to_string()));
     opts
+}
+
+// ── Widget id namespaces ───────────────────────────────────────────────
+//
+// gameui keys text-edit state by a `FocusId` and open-dropdown state by a
+// `DropdownId` (both `u64`). Text inputs need ids that are STABLE across frames
+// for a given field so the cursor/selection survive; the per-list entries fold
+// the row index into a base so each stays distinct. The two id spaces are
+// independent maps, so overlap between focus ids and dropdown ids is harmless —
+// but we keep them in separate ranges for clarity.
+
+const ID_NAME: FocusId = 1;
+const ID_SRV_LABEL: FocusId = 1_000; // + row
+const ID_SRV_URL: FocusId = 2_000; // + row
+const ID_SRV_SECRET: FocusId = 3_000; // + row
+const ID_RULE_SOURCE: FocusId = 4_000; // + row
+const ID_RULE_PATTERN: FocusId = 5_000; // + row
+const ID_CAL_ENDPOINT: FocusId = 6_000;
+const ID_CAL_USER: FocusId = 6_001;
+const ID_CAL_PASSWORD: FocusId = 6_002;
+const ID_CAL_PATH: FocusId = 6_003;
+const ID_CAL_HORIZON: FocusId = 6_010;
+const ID_CAL_REFRESH: FocusId = 6_011;
+const ID_CAL_SNOOZE: FocusId = 6_012;
+const ID_CAL_SUM_HOUR: FocusId = 6_013;
+const ID_CAL_SUM_MIN: FocusId = 6_014;
+
+const DD_TRAY: u64 = 1;
+const DD_SERVER_BASE: u64 = 10_000; // + rule row
+const DD_STATUS_BASE: u64 = 20_000; // + rule row
+const DD_SOUND_BASE: u64 = 30_000; // + rule row
+const DD_ACTION_BASE: u64 = 40_000; // + rule row
+
+// ── Colors ─────────────────────────────────────────────────────────────
+
+const C_TEXT: [f32; 4] = [0.90, 0.90, 0.95, 1.0];
+const C_DIM: [f32; 4] = [0.70, 0.70, 0.80, 1.0];
+const C_WARN: [f32; 4] = [0.86, 0.70, 0.24, 1.0];
+const C_ERR: [f32; 4] = [0.86, 0.31, 0.31, 1.0];
+const C_OK: [f32; 4] = [0.20, 0.80, 0.30, 1.0];
+const C_GRAY: [f32; 4] = [0.50, 0.50, 0.50, 1.0];
+
+/// Index in the sound_options list that represents "Custom File..."
+fn custom_sound_idx() -> usize {
+    sound_options().len()
 }
 
 // ── Editable form state ────────────────────────────────────────────────
@@ -39,7 +99,7 @@ struct ServerEntry {
     url: String,
     secret: String,
     connected: bool,
-    /// Most recent connection error (when disconnected). Shown inline and as a tooltip.
+    /// Most recent connection error (when disconnected). Shown inline.
     last_error: Option<String>,
 }
 
@@ -51,11 +111,6 @@ struct RuleEntry {
     sound_idx: usize,     // 0 = "No Sound", 1..N = builtins, N+1 = custom file
     custom_sound: String, // file path when sound_idx == custom marker
     action_idx: usize,    // 0 = Normal, 1 = Silent, 2 = Dismiss
-}
-
-/// Index in the sound_options list that represents "Custom File..."
-fn custom_sound_idx() -> usize {
-    sound_options().len()
 }
 
 #[derive(Default)]
@@ -87,7 +142,7 @@ struct ServerCalendarFeed {
 }
 
 /// UI-facing shape for CalendarConfig. Flattens the CalendarSource enum
-/// into a `kind` string + all possible fields so egui can render/edit
+/// into a `kind` string + all possible fields so the form can render/edit
 /// them in place without a type switch each frame.
 #[derive(Clone)]
 struct CalendarEntry {
@@ -181,10 +236,7 @@ impl CalendarEntry {
                 if self.endpoint.is_empty() {
                     return None;
                 }
-                Some(calendar_fingerprint(
-                    KIND_ICS_URL,
-                    &strip_auth(&self.endpoint),
-                ))
+                Some(calendar_fingerprint(KIND_ICS_URL, &strip_auth(&self.endpoint)))
             }
             // CalDAV (and any unrecognised kind that the to_config()
             // fallback would treat as CalDAV).
@@ -192,10 +244,7 @@ impl CalendarEntry {
                 if self.endpoint.is_empty() {
                     return None;
                 }
-                Some(calendar_fingerprint(
-                    KIND_CALDAV,
-                    &strip_auth(&self.endpoint),
-                ))
+                Some(calendar_fingerprint(KIND_CALDAV, &strip_auth(&self.endpoint)))
             }
         }
     }
@@ -406,19 +455,36 @@ pub enum SettingsResult {
 pub struct SettingsWindow {
     pub window: Arc<Window>,
     pub surface: WindowSurface,
-    egui_ctx: egui::Context,
-    egui_state: egui_winit::State,
-    egui_renderer: egui_wgpu::Renderer,
     state: SettingsState,
+    /// gameui per-frame widget state (focus ring, scroll offset, open dropdown,
+    /// text-edit cursors). Persistent across frames.
+    ui_state: UiState,
+    /// Reused across frames (`.clear()` each frame) so gameui's text-measure /
+    /// shaped-glyph caches stay warm and the "fresh stack every frame" warning
+    /// stays quiet.
+    layers: LayerStack,
+    /// Accumulated winit input for the current frame, fed by `on_window_event`.
+    input: InputState,
+    theme: Theme,
+    /// Cross-frame drag/click classification feeding `input`.
+    drag: DragTracker,
+    clicks: ClickTracker,
+    start: Instant,
+    /// Content height measured last frame, used to size the scrollbar this
+    /// frame (a one-frame lag is imperceptible and avoids a measure pass).
+    last_content_height: f32,
     result: Option<SettingsResult>,
     connections: ConnectionMap,
     event_proxy: EventLoopProxy<AppEvent>,
+    /// Deferred sound to play after the frame (set by a rule's ▶ button).
+    pending_play_sound: Option<String>,
 }
 
 impl SettingsWindow {
     pub fn new(
         event_loop: &ActiveEventLoop,
         gpu: &GpuContext,
+        host: &UiHost,
         config: &Config,
         connection_status: &HashMap<String, ConnectionState>,
         connections: ConnectionMap,
@@ -440,50 +506,30 @@ impl SettingsWindow {
             .create_surface(window.clone())
             .expect("Failed to create settings surface");
 
-        let egui_ctx = egui::Context::default();
-
-        // Dark theme matching our notification style
-        let mut visuals = egui::Visuals::dark();
-        visuals.window_fill = egui::Color32::from_rgb(30, 30, 36);
-        visuals.panel_fill = egui::Color32::from_rgb(30, 30, 36);
-        visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(38, 38, 44);
-        egui_ctx.set_visuals(visuals);
-
-        let egui_state = egui_winit::State::new(
-            egui_ctx.clone(),
-            egui::ViewportId::ROOT,
-            &*window,
-            Some(window.scale_factor() as f32),
-            None,
-            Some(gpu.device.limits().max_texture_dimension_2d as usize),
-        );
-
-        let egui_renderer = egui_wgpu::Renderer::new(
-            &gpu.device,
-            gpu.surface_format(),
-            None, // no depth format
-            1,    // no MSAA
-            true, // dithering
-        );
-
         let state = SettingsState::from_config(config, connection_status);
 
         Self {
             window,
             surface,
-            egui_ctx,
-            egui_state,
-            egui_renderer,
             state,
+            ui_state: UiState::new(),
+            layers: LayerStack::with_font_system(host.font_system.clone()),
+            input: InputState::default(),
+            theme: crate::ui::settings_theme(host.font.clone()),
+            drag: DragTracker::new(),
+            clicks: ClickTracker::new(),
+            start: Instant::now(),
+            last_content_height: 2000.0,
             result: None,
             connections,
             event_proxy,
+            pending_play_sound: None,
         }
     }
 
     /// Refresh connection status flags from the live connection map.
     /// Non-blocking: if the lock is contended (unlikely), we keep previous values
-    /// and will pick them up next frame.
+    /// and pick them up next frame.
     fn sync_connection_status(&mut self) {
         if let Ok(map) = self.connections.try_read() {
             for entry in &mut self.state.servers {
@@ -498,8 +544,8 @@ impl SettingsWindow {
                     }
                 }
             }
-            // Rebuild server_feeds from the same snapshot so the
-            // calendar section reflects the latest advertisement.
+            // Rebuild server_feeds from the same snapshot so the calendar
+            // section reflects the latest advertisement.
             self.state.server_feeds.clear();
             for entry in &self.state.servers {
                 if let Some(st) = map.get(&entry.url) {
@@ -521,133 +567,188 @@ impl SettingsWindow {
         }
     }
 
-    /// Forward a winit event to egui. Returns true if egui consumed it.
+    /// Feed a winit event into the gameui `InputState`. Returns true when the
+    /// event changed input and the window should be redrawn. The caller handles
+    /// `CloseRequested` / `Resized` / `RedrawRequested` itself.
     pub fn on_window_event(&mut self, event: &WindowEvent) -> bool {
-        let response = self.egui_state.on_window_event(&self.window, event);
-        if response.repaint {
-            self.window.request_redraw();
+        let scale = self.window.scale_factor();
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                self.input.mouse_x = (position.x / scale) as f32;
+                self.input.mouse_y = (position.y / scale) as f32;
+                true
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = *state == ElementState::Pressed;
+                match button {
+                    MouseButton::Left => {
+                        if pressed && !self.input.mouse_down {
+                            self.input.mouse_clicked = true;
+                        } else if !pressed && self.input.mouse_down {
+                            self.input.mouse_released = true;
+                        }
+                        self.input.mouse_down = pressed;
+                    }
+                    MouseButton::Right => {
+                        if pressed && !self.input.mouse_right_down {
+                            self.input.mouse_right_clicked = true;
+                        } else if !pressed && self.input.mouse_right_down {
+                            self.input.mouse_right_released = true;
+                        }
+                        self.input.mouse_right_down = pressed;
+                    }
+                    MouseButton::Middle => {
+                        if pressed && !self.input.mouse_middle_down {
+                            self.input.mouse_middle_clicked = true;
+                        } else if !pressed && self.input.mouse_middle_down {
+                            self.input.mouse_middle_released = true;
+                        }
+                        self.input.mouse_middle_down = pressed;
+                    }
+                    _ => {}
+                }
+                true
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.input.scroll_delta = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => *y,
+                    MouseScrollDelta::PixelDelta(p) => (p.y / 20.0) as f32,
+                };
+                true
+            }
+            WindowEvent::KeyboardInput { event: ke, .. } => {
+                let pressed = ke.state == ElementState::Pressed;
+                if let PhysicalKey::Code(code) = ke.physical_key {
+                    match code {
+                        KeyCode::ArrowLeft => self.input.key_left = pressed,
+                        KeyCode::ArrowRight => self.input.key_right = pressed,
+                        KeyCode::ArrowUp => self.input.key_up = pressed,
+                        KeyCode::ArrowDown => self.input.key_down = pressed,
+                        KeyCode::Home => self.input.key_home = pressed,
+                        KeyCode::End => self.input.key_end = pressed,
+                        KeyCode::Delete => self.input.key_delete = pressed,
+                        KeyCode::Space if pressed => self.input.key_space = true,
+                        KeyCode::Tab if pressed => self.input.key_tab = true,
+                        KeyCode::Escape if pressed => self.input.key_escape = true,
+                        KeyCode::Backspace if pressed => self.input.backspace_pressed = true,
+                        KeyCode::Enter if pressed => self.input.enter_pressed = true,
+                        KeyCode::ShiftLeft | KeyCode::ShiftRight => {
+                            self.input.shift_pressed = pressed;
+                        }
+                        KeyCode::ControlLeft | KeyCode::ControlRight => {
+                            self.input.ctrl_pressed = pressed;
+                        }
+                        _ => {}
+                    }
+                }
+                // winit 0.30 delivers typed characters via `KeyEvent::text`.
+                if pressed
+                    && let Some(text) = &ke.text
+                {
+                    for c in text.chars() {
+                        if !c.is_control() {
+                            self.input.text_input.push(c);
+                        }
+                    }
+                }
+                true
+            }
+            _ => false,
         }
-        response.consumed
     }
 
-    /// Full egui render cycle. Returns egui's requested repaint delay for
-    /// the root viewport: `Duration::ZERO` means "repaint immediately",
-    /// `Duration::MAX` means "no repaint scheduled — wait for input". The
-    /// caller uses this to drive the winit `ControlFlow` instead of
-    /// redrawing every frame (which otherwise pins a CPU core while the
-    /// window is open, e.g. for the text-cursor blink timer).
-    pub fn render(&mut self, gpu: &GpuContext) -> std::time::Duration {
+    /// Build and render one frame. The GPU renderer + atlas are shared via
+    /// `host`; this window supplies its own state/input/theme/layers.
+    pub fn render(&mut self, host: &mut UiHost, gpu: &GpuContext) {
         self.sync_connection_status();
 
-        let raw_input = self.egui_state.take_egui_input(&self.window);
+        let scale = self.window.scale_factor() as f32;
+        let (w_px, h_px) = self.surface.size;
+        let logical_w = w_px as f32 / scale;
+        let logical_h = h_px as f32 / scale;
 
-        // Take state out to avoid borrow conflict with egui_ctx.run()
-        let mut state = std::mem::take(&mut self.state);
-        let mut result = self.result.take();
+        // Classify this frame's pointer gesture before deriving any input view.
+        let t = self.start.elapsed().as_secs_f64();
+        self.drag.update(&mut self.input);
+        self.clicks.update(&mut self.input, t);
 
-        let event_proxy = self.event_proxy.clone();
-        let full_output = self.egui_ctx.run(raw_input, |ctx| {
-            draw_settings_ui(ctx, &mut state, &mut result, &event_proxy);
-        });
+        // Destructure into disjoint field borrows so the UiContext can hold
+        // `layers`/`ui_state`/`theme` while the build closure mutates `state`.
+        let Self {
+            state,
+            ui_state,
+            layers,
+            input,
+            theme,
+            result,
+            event_proxy,
+            last_content_height,
+            pending_play_sound,
+            ..
+        } = self;
 
-        self.state = state;
-        self.result = result;
+        layers.clear();
+        wgpu_gameui::map_keyboard(input);
 
-        // How long until egui wants the next frame (cursor blink, hover
-        // animations, …). Default to "no scheduled repaint" if the root
-        // viewport is somehow absent.
-        let repaint_delay = full_output
-            .viewport_output
-            .get(&egui::ViewportId::ROOT)
-            .map(|v| v.repaint_delay)
-            .unwrap_or(std::time::Duration::MAX);
+        // Per-frame setup on the RAW input — `begin_frame` folds in the
+        // dropdown/focus/anim per-frame state and seeds the auto-advance gap.
+        // Then float the open dropdown's popup layer (from last frame's
+        // geometry) so `input_for_base` masks clicks to widgets sitting behind
+        // the open list, and derive the base-layer input the form widgets see.
+        ui_state.begin_frame(input, theme, 0.0, &ManualNav);
+        let dropdown_popup = ui_state.push_dropdown_layer(layers);
+        let base_input = layers.input_for_base(input);
 
-        self.egui_state
-            .handle_platform_output(&self.window, full_output.platform_output);
+        let margin = 12.0;
+        let bar_h = 40.0;
+        let view_w = (logical_w - margin * 2.0).max(0.0);
+        ui_state.scroll.content_size = [view_w, *last_content_height];
 
-        let paint_jobs = self
-            .egui_ctx
-            .tessellate(full_output.shapes, full_output.pixels_per_point);
-
-        // Update textures
-        for (id, delta) in &full_output.textures_delta.set {
-            self.egui_renderer
-                .update_texture(&gpu.device, &gpu.queue, *id, delta);
-        }
-
-        let screen = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [self.surface.size.0, self.surface.size.1],
-            pixels_per_point: self.window.scale_factor() as f32,
+        let content_h = {
+            let mut ui = UiContext::interactive_layers(layers, &base_input, ui_state, theme);
+            build_ui(
+                &mut ui,
+                state,
+                result,
+                event_proxy,
+                pending_play_sound,
+                logical_w,
+                logical_h,
+                margin,
+                bar_h,
+            )
         };
+        *last_content_height = content_h.max(1.0);
 
-        let mut encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("egui settings encoder"),
-            });
+        // Draw the open dropdown's floating option list into the popup layer and
+        // apply any selection. Must run BEFORE `end_frame`, which dismisses the
+        // dropdown on click-outside / Escape.
+        if let Some((id, idx)) =
+            ui_state.draw_dropdown_layer(layers, dropdown_popup, &StyleResolver::new(theme), input)
+        {
+            apply_dropdown(state, id, idx);
+        }
+        ui_state.end_frame();
 
-        let user_cmd_bufs = self.egui_renderer.update_buffers(
-            &gpu.device,
-            &gpu.queue,
-            &mut encoder,
-            &paint_jobs,
-            &screen,
+        crate::ui::render_surface_layers(
+            host,
+            gpu,
+            &self.surface,
+            scale,
+            wgpu::Color {
+                r: 0.12,
+                g: 0.12,
+                b: 0.14,
+                a: 1.0,
+            },
+            &self.layers,
         );
 
-        let output = match self.surface.surface.get_current_texture() {
-            Ok(t) => t,
-            Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
-                self.surface
-                    .resize(gpu, self.surface.size.0, self.surface.size.1);
-                // The resize triggers a fresh redraw; repaint asap to recover.
-                return std::time::Duration::ZERO;
-            }
-            Err(e) => {
-                tracing::error!("Settings surface error: {}", e);
-                return repaint_delay;
-            }
-        };
-        let view = output
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.input.end_frame();
 
-        {
-            let mut rpass = encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("egui settings"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.12,
-                                g: 0.12,
-                                b: 0.14,
-                                a: 1.0,
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                })
-                .forget_lifetime();
-
-            self.egui_renderer.render(&mut rpass, &paint_jobs, &screen);
+        if let Some(name) = self.pending_play_sound.take() {
+            sound::play_sound(&name);
         }
-
-        let mut cmd_bufs: Vec<wgpu::CommandBuffer> = user_cmd_bufs;
-        cmd_bufs.push(encoder.finish());
-        gpu.queue.submit(cmd_bufs);
-        output.present();
-
-        // Free textures
-        for id in &full_output.textures_delta.free {
-            self.egui_renderer.free_texture(id);
-        }
-
-        repaint_delay
     }
 
     pub fn take_result(&mut self) -> Option<SettingsResult> {
@@ -655,178 +756,208 @@ impl SettingsWindow {
     }
 }
 
-// ── UI drawing (free functions to avoid borrow conflicts) ──────────────
+// ── UI building (free functions over the interactive UiContext) ─────────
 
-fn draw_settings_ui(
-    ctx: &egui::Context,
+/// Draw the whole settings form: a fixed bottom action bar plus a scrollable
+/// content area. Returns the measured content height (for next frame's
+/// scrollbar).
+#[allow(clippy::too_many_arguments)]
+fn build_ui(
+    ui: &mut UiContext,
     state: &mut SettingsState,
     result: &mut Option<SettingsResult>,
     event_proxy: &EventLoopProxy<AppEvent>,
-) {
-    egui::CentralPanel::default().show(ctx, |ui| {
-        // Fixed bottom buttons
-        egui::TopBottomPanel::bottom("actions").show_inside(ui, |ui| {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Save").clicked() {
-                    apply_autostart_from_state(state);
-                    *result = Some(SettingsResult::Save(state.to_config()));
-                }
-                if ui.button("Cancel").clicked() {
-                    *result = Some(SettingsResult::Cancel);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak(format!("v{}", env!("CARGO_PKG_VERSION")));
-                });
-            });
-            ui.add_space(4.0);
-        });
+    pending_play_sound: &mut Option<String>,
+    logical_w: f32,
+    logical_h: f32,
+    margin: f32,
+    bar_h: f32,
+) -> f32 {
+    let view_w = (logical_w - margin * 2.0).max(0.0);
+    let view_h = (logical_h - bar_h - margin * 2.0).max(0.0);
 
-        // Scrollable content
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("Cross-Notifier Settings");
-            ui.add_space(8.0);
+    // ── Fixed bottom action bar ──
+    ui.push();
+    ui.translate(margin, logical_h - bar_h + 6.0);
+    ui.set_auto_advance(false);
+    {
+        ui.push();
+        if ui.text_button("Save", Some(72.0), Some(28.0)) {
+            apply_autostart_from_state(state);
+            *result = Some(SettingsResult::Save(state.to_config()));
+        }
+        ui.pop();
+        ui.push();
+        ui.translate(80.0, 0.0);
+        if ui.text_button("Cancel", Some(72.0), Some(28.0)) {
+            *result = Some(SettingsResult::Cancel);
+        }
+        ui.pop();
+        ui.push();
+        ui.translate(view_w - 56.0, 7.0);
+        ui.text_line(&format!("v{}", env!("CARGO_PKG_VERSION")), C_DIM);
+        ui.pop();
+    }
+    ui.set_auto_advance(true);
+    ui.pop();
 
-            // Client name
-            ui.horizontal(|ui| {
-                ui.label("Name:");
-                ui.text_edit_singleline(&mut state.name);
-            });
+    // ── Scrollable content ──
+    ui.push();
+    ui.translate(margin, margin);
+    let inner = ui.scroll_begin(Some(view_w), view_h);
+    ui.push();
+    ui.translate(inner.x - margin, inner.y - margin);
+    let content_w = view_w - 16.0; // leave room for the scrollbar
+    let y0 = ui.cursor()[1];
 
-            ui.add_space(16.0);
-            ui.separator();
-            ui.add_space(8.0);
+    heading(ui, "Cross-Notifier Settings");
+    gap(ui, 4.0);
 
-            draw_servers(ui, state, event_proxy);
+    // Client name
+    labeled_input(ui, "Name:", 56.0, ID_NAME, &mut state.name, "", 240.0);
 
-            ui.add_space(16.0);
-            ui.separator();
-            ui.add_space(8.0);
+    section_sep(ui);
+    draw_servers(ui, state, event_proxy, content_w);
 
-            draw_rules(ui, state);
+    section_sep(ui);
+    draw_rules(ui, state, pending_play_sound, content_w);
 
-            ui.add_space(16.0);
-            ui.separator();
-            ui.add_space(8.0);
+    section_sep(ui);
+    draw_calendar(ui, state, content_w);
 
-            draw_calendar(ui, state);
+    section_sep(ui);
+    draw_appearance(ui, state);
 
-            ui.add_space(16.0);
-            ui.separator();
-            ui.add_space(8.0);
+    section_sep(ui);
+    ui.text("Startup:");
+    state.autostart_enabled = ui.checkbox("Start automatically on login", state.autostart_enabled);
 
-            draw_appearance(ui, state);
+    section_sep(ui);
+    ui.text("Debug:");
+    state.debug_font_metrics = ui.checkbox("Show font metrics overlay", state.debug_font_metrics);
 
-            ui.add_space(16.0);
-            ui.separator();
-            ui.add_space(8.0);
-
-            ui.label("Startup:");
-            ui.checkbox(&mut state.autostart_enabled, "Start automatically on login");
-
-            ui.add_space(16.0);
-            ui.separator();
-            ui.add_space(8.0);
-
-            ui.label("Debug:");
-            ui.checkbox(&mut state.debug_font_metrics, "Show font metrics overlay");
-
-            ui.add_space(16.0);
-        });
-    });
+    gap(ui, 12.0);
+    let height = ui.cursor()[1] - y0;
+    ui.pop();
+    ui.scroll_end();
+    ui.pop();
+    height
 }
 
 fn draw_servers(
-    ui: &mut egui::Ui,
+    ui: &mut UiContext,
     state: &mut SettingsState,
     event_proxy: &EventLoopProxy<AppEvent>,
+    content_w: f32,
 ) {
-    ui.label("Notification Servers:");
-    ui.add_space(4.0);
+    ui.text("Notification Servers:");
+    gap(ui, 2.0);
 
     let mut to_remove: Option<usize> = None;
+    let row_h = 24.0;
 
     for i in 0..state.servers.len() {
-        ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                // Connection indicator:
-                //   green  = connected
-                //   red    = disconnected with an error (something's wrong)
-                //   gray   = disconnected cleanly / never attempted
-                let color = if state.servers[i].connected {
-                    egui::Color32::from_rgb(51, 204, 76)
-                } else if state.servers[i].last_error.is_some() {
-                    egui::Color32::from_rgb(220, 80, 80)
-                } else {
-                    egui::Color32::from_rgb(128, 128, 128)
-                };
-                let (rect, indicator) =
-                    ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                ui.painter().circle_filled(rect.center(), 5.0, color);
-                // Hover tooltip explains status (and surfaces the error).
-                let tooltip = if state.servers[i].connected {
-                    "Connected".to_string()
-                } else if let Some(err) = &state.servers[i].last_error {
-                    format!("Connection failed: {}", err)
-                } else {
-                    "Not connected".to_string()
-                };
-                indicator.on_hover_text(tooltip);
+        // Row: [status dot] Label [..] URL [..] Secret [..] Reconnect  X
+        ui.set_auto_advance(false);
+        let s = &state.servers[i];
+        let dot = if s.connected {
+            C_OK
+        } else if s.last_error.is_some() {
+            C_ERR
+        } else {
+            C_GRAY
+        };
+        let mut x = 0.0;
+        // status dot
+        ui.push();
+        ui.translate(x, 7.0);
+        ui.rounded_rect(10.0, 10.0, 5.0, dot);
+        ui.pop();
+        x += 18.0;
 
-                ui.label("Label:");
-                let label_edit = egui::TextEdit::singleline(&mut state.servers[i].label)
-                    .desired_width(70.0)
-                    .hint_text("Work");
-                ui.add(label_edit);
+        ui.push();
+        ui.translate(x, 4.0);
+        ui.text_line("Label", C_DIM);
+        ui.pop();
+        x += 38.0;
+        ui.push();
+        ui.translate(x, 0.0);
+        ui.text_input(ID_SRV_LABEL + i as u64, &mut state.servers[i].label, "Work", Some(70.0));
+        ui.pop();
+        x += 78.0;
 
-                ui.label("URL:");
-                let url_edit = egui::TextEdit::singleline(&mut state.servers[i].url)
-                    .desired_width(180.0)
-                    .hint_text("ws://host:9876/ws");
-                ui.add(url_edit);
+        ui.push();
+        ui.translate(x, 4.0);
+        ui.text_line("URL", C_DIM);
+        ui.pop();
+        x += 26.0;
+        ui.push();
+        ui.translate(x, 0.0);
+        ui.text_input(
+            ID_SRV_URL + i as u64,
+            &mut state.servers[i].url,
+            "ws://host:9876/ws",
+            Some(180.0),
+        );
+        ui.pop();
+        x += 188.0;
 
-                ui.label("Secret:");
-                let secret_edit = egui::TextEdit::singleline(&mut state.servers[i].secret)
-                    .desired_width(100.0)
-                    .password(true);
-                ui.add(secret_edit);
+        ui.push();
+        ui.translate(x, 4.0);
+        ui.text_line("Secret", C_DIM);
+        ui.pop();
+        x += 42.0;
+        ui.push();
+        ui.translate(x, 0.0);
+        ui.password_input(
+            ID_SRV_SECRET + i as u64,
+            &mut state.servers[i].secret,
+            "",
+            Some(90.0),
+        );
+        ui.pop();
+        x += 98.0;
 
-                // Reconnect button — disabled if URL is empty (nothing to connect to).
-                let url = state.servers[i].url.clone();
-                let can_reconnect = !url.is_empty();
-                if ui
-                    .add_enabled(can_reconnect, egui::Button::new("Reconnect"))
-                    .on_hover_text("Drop the current connection and reconnect immediately")
-                    .clicked()
-                {
-                    let _ = event_proxy.send_event(AppEvent::ReconnectServer { url });
-                }
-
-                if ui.button("X").clicked() {
-                    to_remove = Some(i);
-                }
-            });
-
-            // Inline error text under the row, only when disconnected and we
-            // know *why*. Colored to match the red indicator so the link is obvious.
-            if !state.servers[i].connected
-                && let Some(err) = &state.servers[i].last_error
-            {
-                ui.horizontal(|ui| {
-                    // Left gutter to line up under the edit fields, not the indicator.
-                    ui.add_space(18.0);
-                    ui.colored_label(egui::Color32::from_rgb(220, 80, 80), format!("⚠ {}", err));
-                });
+        let url = state.servers[i].url.clone();
+        let can_reconnect = !url.is_empty();
+        ui.push();
+        ui.translate(x, 0.0);
+        ui.enabled_scope(can_reconnect, |ui| {
+            if ui.text_button("Reconnect", Some(84.0), Some(24.0)) {
+                let _ = event_proxy.send_event(AppEvent::ReconnectServer { url: url.clone() });
             }
         });
+        ui.pop();
+        x += 92.0;
+
+        ui.push();
+        ui.translate(x, 0.0);
+        if ui.text_button("X", Some(24.0), Some(24.0)) {
+            to_remove = Some(i);
+        }
+        ui.pop();
+
+        ui.set_auto_advance(true);
+        ui.advance_cursor(row_h + 2.0);
+
+        // Inline error under the row, when disconnected and we know why.
+        if !state.servers[i].connected
+            && let Some(err) = &state.servers[i].last_error
+        {
+            ui.push();
+            ui.translate(18.0, 0.0);
+            ui.text_line(&format!("⚠ {err}"), C_ERR);
+            ui.pop();
+            ui.advance_cursor(18.0);
+        }
     }
 
     if let Some(idx) = to_remove {
         state.servers.remove(idx);
     }
 
-    ui.add_space(4.0);
-    if ui.button("+ Add Server").clicked() {
+    gap(ui, 2.0);
+    if ui.text_button("+ Add Server", Some(120.0), Some(24.0)) {
         state.servers.push(ServerEntry {
             label: String::new(),
             url: String::new(),
@@ -835,19 +966,24 @@ fn draw_servers(
             last_error: None,
         });
     }
+    let _ = content_w;
 }
 
-fn draw_rules(ui: &mut egui::Ui, state: &mut SettingsState) {
-    ui.label("Notification Rules:");
-    ui.checkbox(&mut state.rules_enabled, "Enable notification rules");
+fn draw_rules(
+    ui: &mut UiContext,
+    state: &mut SettingsState,
+    pending_play_sound: &mut Option<String>,
+    content_w: f32,
+) {
+    ui.text("Notification Rules:");
+    state.rules_enabled = ui.checkbox("Enable notification rules", state.rules_enabled);
 
     if !state.rules_enabled {
         return;
     }
+    gap(ui, 2.0);
 
-    ui.add_space(4.0);
-
-    // Build server options for dropdown: "Any Server" + server labels
+    // "Any Server" + server labels, as owned strings then &str for the dropdown.
     let server_options: Vec<String> = std::iter::once("Any Server".to_string())
         .chain(state.servers.iter().map(|s| {
             if s.label.is_empty() {
@@ -857,151 +993,159 @@ fn draw_rules(ui: &mut egui::Ui, state: &mut SettingsState) {
             }
         }))
         .collect();
+    let server_refs: Vec<&str> = server_options.iter().map(|s| s.as_str()).collect();
 
     let sound_opts = sound_options();
+    let sound_refs: Vec<&str> = sound_opts.iter().map(|s| s.as_str()).collect();
+    let custom_idx = custom_sound_idx();
 
     let mut to_remove: Option<usize> = None;
-    let mut play_sound_name: Option<String> = None;
 
     for i in 0..state.rules.len() {
-        egui::Frame::default()
-            .inner_margin(8.0)
-            .fill(egui::Color32::from_rgb(38, 38, 44))
-            .corner_radius(4.0)
-            .show(ui, |ui| {
-                // Row 1: Filters
-                ui.horizontal(|ui| {
-                    ui.label("If:");
+        // Card background: two rows of controls.
+        let card_h = 66.0;
+        ui.rounded_rect(content_w, card_h, 4.0, [0.149, 0.149, 0.172, 1.0]);
 
-                    let server_label = server_options
-                        .get(state.rules[i].server_idx)
-                        .cloned()
-                        .unwrap_or_else(|| "Any Server".to_string());
-                    egui::ComboBox::from_id_salt(format!("rule_server_{}", i))
-                        .selected_text(&server_label)
-                        .width(100.0)
-                        .show_ui(ui, |ui| {
-                            for (idx, opt) in server_options.iter().enumerate() {
-                                ui.selectable_value(&mut state.rules[i].server_idx, idx, opt);
-                            }
-                        });
+        // Row 1: If [server] Source [..] [status] Pattern [..]  X
+        ui.set_auto_advance(false);
+        let mut x = 8.0;
+        ui.push();
+        ui.translate(x, 12.0);
+        ui.text_line("If:", C_DIM);
+        ui.pop();
+        x += 24.0;
+        ui.push();
+        ui.translate(x, 6.0);
+        ui.dropdown(
+            DD_SERVER_BASE + i as u64,
+            &server_refs,
+            state.rules[i].server_idx.min(server_refs.len().saturating_sub(1)),
+            Some(100.0),
+        );
+        ui.pop();
+        x += 108.0;
+        ui.push();
+        ui.translate(x, 10.0);
+        ui.text_line("Source", C_DIM);
+        ui.pop();
+        x += 46.0;
+        ui.push();
+        ui.translate(x, 6.0);
+        ui.text_input(ID_RULE_SOURCE + i as u64, &mut state.rules[i].source, "any", Some(70.0));
+        ui.pop();
+        x += 78.0;
+        ui.push();
+        ui.translate(x, 6.0);
+        ui.dropdown(
+            DD_STATUS_BASE + i as u64,
+            STATUS_OPTIONS,
+            state.rules[i].status_idx,
+            Some(88.0),
+        );
+        ui.pop();
+        x += 96.0;
+        ui.push();
+        ui.translate(x, 10.0);
+        ui.text_line("Pat", C_DIM);
+        ui.pop();
+        x += 26.0;
+        ui.push();
+        ui.translate(x, 6.0);
+        ui.text_input(ID_RULE_PATTERN + i as u64, &mut state.rules[i].pattern, "regex", Some(70.0));
+        ui.pop();
+        x += 78.0;
+        ui.push();
+        ui.translate(x, 6.0);
+        if ui.text_button("X", Some(24.0), Some(24.0)) {
+            to_remove = Some(i);
+        }
+        ui.pop();
 
-                    ui.label("Source:");
-                    let source_edit = egui::TextEdit::singleline(&mut state.rules[i].source)
-                        .desired_width(70.0)
-                        .hint_text("any");
-                    ui.add(source_edit);
+        // Row 2: Then [action]  (Normal only) [sound] ...  ▶
+        let mut x2 = 8.0;
+        ui.push();
+        ui.translate(x2, 42.0);
+        ui.text_line("Then:", C_DIM);
+        ui.pop();
+        x2 += 40.0;
+        ui.push();
+        ui.translate(x2, 38.0);
+        ui.dropdown(
+            DD_ACTION_BASE + i as u64,
+            ACTION_OPTIONS,
+            state.rules[i].action_idx,
+            Some(80.0),
+        );
+        ui.pop();
+        x2 += 88.0;
 
-                    let status_label = STATUS_OPTIONS
-                        .get(state.rules[i].status_idx)
-                        .unwrap_or(&"Any Status");
-                    egui::ComboBox::from_id_salt(format!("rule_status_{}", i))
-                        .selected_text(*status_label)
-                        .width(90.0)
-                        .show_ui(ui, |ui| {
-                            for (idx, opt) in STATUS_OPTIONS.iter().enumerate() {
-                                ui.selectable_value(&mut state.rules[i].status_idx, idx, *opt);
-                            }
-                        });
+        if state.rules[i].action_idx == 0 {
+            ui.push();
+            ui.translate(x2, 38.0);
+            ui.dropdown(
+                DD_SOUND_BASE + i as u64,
+                &sound_refs,
+                state.rules[i].sound_idx.min(sound_refs.len().saturating_sub(1)),
+                Some(100.0),
+            );
+            ui.pop();
+            x2 += 108.0;
 
-                    ui.label("Pattern:");
-                    let pattern_edit = egui::TextEdit::singleline(&mut state.rules[i].pattern)
-                        .desired_width(70.0)
-                        .hint_text("regex");
-                    ui.add(pattern_edit);
+            ui.push();
+            ui.translate(x2, 38.0);
+            if ui.text_button("...", Some(30.0), Some(24.0))
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Audio", &["wav", "mp3", "ogg", "flac"])
+                    .pick_file()
+            {
+                state.rules[i].custom_sound = path.to_string_lossy().to_string();
+                state.rules[i].sound_idx = custom_idx;
+            }
+            ui.pop();
+            x2 += 36.0;
 
-                    if ui.button("X").clicked() {
-                        to_remove = Some(i);
-                    }
-                });
+            // Show the chosen custom file name inline.
+            if state.rules[i].sound_idx == custom_idx && !state.rules[i].custom_sound.is_empty() {
+                let name = std::path::Path::new(&state.rules[i].custom_sound)
+                    .file_name()
+                    .map(|f| f.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                ui.push();
+                ui.translate(x2, 42.0);
+                ui.text_line(&name, C_DIM);
+                ui.pop();
+                x2 += 90.0;
+            }
 
-                // Row 2: Actions
-                ui.horizontal(|ui| {
-                    ui.label("Then:");
+            let has_sound = if state.rules[i].sound_idx == custom_idx {
+                !state.rules[i].custom_sound.is_empty()
+            } else {
+                state.rules[i].sound_idx > 0
+            };
+            if has_sound {
+                ui.push();
+                ui.translate(x2, 38.0);
+                if ui.text_button("\u{25B6}", Some(28.0), Some(24.0)) {
+                    let name = if state.rules[i].sound_idx == custom_idx {
+                        state.rules[i].custom_sound.clone()
+                    } else {
+                        sound_opts.get(state.rules[i].sound_idx).cloned().unwrap_or_default()
+                    };
+                    *pending_play_sound = Some(name);
+                }
+                ui.pop();
+            }
+        }
 
-                    let action_label = ACTION_OPTIONS
-                        .get(state.rules[i].action_idx)
-                        .unwrap_or(&"Normal");
-                    egui::ComboBox::from_id_salt(format!("rule_action_{}", i))
-                        .selected_text(*action_label)
-                        .width(80.0)
-                        .show_ui(ui, |ui| {
-                            for (idx, opt) in ACTION_OPTIONS.iter().enumerate() {
-                                ui.selectable_value(&mut state.rules[i].action_idx, idx, *opt);
-                            }
-                        });
-
-                    // Sound dropdown + file browser (only for Normal action)
-                    if state.rules[i].action_idx == 0 {
-                        let custom_idx = custom_sound_idx();
-                        let sound_label = if state.rules[i].sound_idx == custom_idx {
-                            // Show filename only for custom paths
-                            std::path::Path::new(&state.rules[i].custom_sound)
-                                .file_name()
-                                .map(|f| f.to_string_lossy().to_string())
-                                .unwrap_or_else(|| "Custom File".to_string())
-                        } else {
-                            sound_opts
-                                .get(state.rules[i].sound_idx)
-                                .cloned()
-                                .unwrap_or_else(|| "No Sound".to_string())
-                        };
-                        egui::ComboBox::from_id_salt(format!("rule_sound_{}", i))
-                            .selected_text(&sound_label)
-                            .width(100.0)
-                            .show_ui(ui, |ui| {
-                                for (idx, opt) in sound_opts.iter().enumerate() {
-                                    ui.selectable_value(
-                                        &mut state.rules[i].sound_idx,
-                                        idx,
-                                        opt.as_str(),
-                                    );
-                                }
-                            });
-
-                        // Browse button for custom file
-                        if ui.button("...").clicked()
-                            && let Some(path) = rfd::FileDialog::new()
-                                .add_filter("Audio", &["wav", "mp3", "ogg", "flac"])
-                                .pick_file()
-                        {
-                            state.rules[i].custom_sound = path.to_string_lossy().to_string();
-                            state.rules[i].sound_idx = custom_idx;
-                        }
-
-                        // Play button
-                        let has_sound = if state.rules[i].sound_idx == custom_idx {
-                            !state.rules[i].custom_sound.is_empty()
-                        } else {
-                            state.rules[i].sound_idx > 0
-                        };
-                        if has_sound && ui.button("\u{25B6}").clicked() {
-                            let name = if state.rules[i].sound_idx == custom_idx {
-                                state.rules[i].custom_sound.clone()
-                            } else {
-                                sound_opts
-                                    .get(state.rules[i].sound_idx)
-                                    .cloned()
-                                    .unwrap_or_default()
-                            };
-                            play_sound_name = Some(name);
-                        }
-                    }
-                });
-            });
-
-        ui.add_space(4.0);
+        ui.set_auto_advance(true);
+        ui.advance_cursor(card_h + 6.0);
     }
 
     if let Some(idx) = to_remove {
         state.rules.remove(idx);
     }
 
-    if let Some(name) = play_sound_name {
-        sound::play_sound(&name);
-    }
-
-    if ui.button("+ Add Rule").clicked() {
+    if ui.text_button("+ Add Rule", Some(110.0), Some(24.0)) {
         state.rules.push(RuleEntry {
             server_idx: 0,
             source: String::new(),
@@ -1014,9 +1158,312 @@ fn draw_rules(ui: &mut egui::Ui, state: &mut SettingsState) {
     }
 }
 
+fn draw_calendar(ui: &mut UiContext, state: &mut SettingsState, content_w: f32) {
+    ui.text("Calendar:");
+
+    // Server-side feeds (display only).
+    if !state.server_feeds.is_empty() {
+        let local_fp = state.calendar.as_ref().and_then(|c| c.fingerprint());
+        ui.text_line(
+            &format!("Server-side calendar feeds ({})", state.server_feeds.len()),
+            C_TEXT,
+        );
+        ui.advance_cursor(18.0);
+        for feed in &state.server_feeds {
+            ui.text_line(
+                &format!(
+                    "• {} — {} ({})   id: {}",
+                    feed.server_label,
+                    feed.label,
+                    kind_pretty(&feed.kind),
+                    feed.fingerprint
+                ),
+                C_DIM,
+            );
+            ui.advance_cursor(18.0);
+            if let Some(local) = &local_fp {
+                let msg = if local == &feed.fingerprint {
+                    "  ⚠ Same calendar as your local config — you'll see every reminder twice."
+                } else {
+                    "  ⚠ Different from your local calendar — you'll receive reminders from BOTH."
+                };
+                ui.text_line(msg, C_WARN);
+                ui.advance_cursor(18.0);
+            }
+        }
+        if local_fp.is_none() && state.calendar.is_some() {
+            ui.text_line("Local calendar source is incomplete; can't compare yet.", C_DIM);
+            ui.advance_cursor(18.0);
+        }
+        gap(ui, 2.0);
+    }
+
+    let mut enabled = state.calendar.is_some();
+    let new_enabled = ui.checkbox("Enable calendar reminders", enabled);
+    if new_enabled != enabled {
+        enabled = new_enabled;
+        if enabled {
+            state.calendar = Some(CalendarEntry::default());
+        } else {
+            state.calendar = None;
+        }
+    }
+
+    let Some(cal) = state.calendar.as_mut() else {
+        return;
+    };
+
+    gap(ui, 2.0);
+    // Source selector (vertical radio group; kind string <-> index).
+    let src_idx = match cal.kind.as_str() {
+        "icsUrl" => 1,
+        "icsFile" => 2,
+        _ => 0,
+    };
+    let picked = ui.radio_group(&["CalDAV", "ICS URL", "ICS File"], src_idx);
+    if picked != src_idx {
+        cal.kind = match picked {
+            1 => "icsUrl".into(),
+            2 => "icsFile".into(),
+            _ => "caldav".into(),
+        };
+    }
+
+    gap(ui, 2.0);
+    match cal.kind.as_str() {
+        "icsFile" => {
+            ui.set_auto_advance(false);
+            ui.push();
+            ui.translate(0.0, 4.0);
+            ui.text_line("File", C_DIM);
+            ui.pop();
+            ui.push();
+            ui.translate(40.0, 0.0);
+            ui.text_input(ID_CAL_PATH, &mut cal.path, "/path/to/calendar.ics", Some(360.0));
+            ui.pop();
+            ui.push();
+            ui.translate(408.0, 0.0);
+            if ui.text_button("Browse…", Some(78.0), Some(24.0))
+                && let Some(p) = rfd::FileDialog::new()
+                    .add_filter("iCalendar", &["ics"])
+                    .pick_file()
+            {
+                cal.path = p.to_string_lossy().into_owned();
+            }
+            ui.pop();
+            ui.set_auto_advance(true);
+            ui.advance_cursor(28.0);
+        }
+        _ => {
+            let (label, hint) = if cal.kind == "icsUrl" {
+                ("URL", "https://example.com/cal.ics")
+            } else {
+                ("Endpoint", "https://caldav.example.com/dav/…/")
+            };
+            labeled_input(ui, label, 68.0, ID_CAL_ENDPOINT, &mut cal.endpoint, hint, 400.0);
+            // User + password on one row.
+            ui.set_auto_advance(false);
+            ui.push();
+            ui.translate(0.0, 4.0);
+            ui.text_line("User", C_DIM);
+            ui.pop();
+            ui.push();
+            ui.translate(40.0, 0.0);
+            ui.text_input(
+                ID_CAL_USER,
+                &mut cal.user,
+                if cal.kind == "icsUrl" { "(optional)" } else { "email" },
+                Some(200.0),
+            );
+            ui.pop();
+            ui.push();
+            ui.translate(250.0, 4.0);
+            ui.text_line("Pass", C_DIM);
+            ui.pop();
+            ui.push();
+            ui.translate(290.0, 0.0);
+            ui.password_input(ID_CAL_PASSWORD, &mut cal.password, "app password", Some(180.0));
+            ui.pop();
+            ui.set_auto_advance(true);
+            ui.advance_cursor(28.0);
+        }
+    }
+
+    gap(ui, 2.0);
+    // Look ahead / refresh / snooze on one row.
+    ui.set_auto_advance(false);
+    let mut x = 0.0;
+    ui.push();
+    ui.translate(x, 4.0);
+    ui.text_line("Look ahead", C_DIM);
+    ui.pop();
+    x += 76.0;
+    number_u32(ui, ID_CAL_HORIZON, &mut cal.horizon_hours, 1, 720, x, 64.0);
+    x += 66.0;
+    ui.push();
+    ui.translate(x, 4.0);
+    ui.text_line("h  Refresh", C_DIM);
+    ui.pop();
+    x += 72.0;
+    number_u32(ui, ID_CAL_REFRESH, &mut cal.refresh_minutes, 1, 240, x, 64.0);
+    x += 66.0;
+    ui.push();
+    ui.translate(x, 4.0);
+    ui.text_line("m  Snooze", C_DIM);
+    ui.pop();
+    x += 72.0;
+    number_u32(ui, ID_CAL_SNOOZE, &mut cal.snooze_hours, 1, 24, x, 64.0);
+    x += 66.0;
+    ui.push();
+    ui.translate(x, 4.0);
+    ui.text_line("h", C_DIM);
+    ui.pop();
+    ui.set_auto_advance(true);
+    ui.advance_cursor(28.0);
+
+    gap(ui, 2.0);
+    cal.summary_enabled = ui.checkbox("Daily summary", cal.summary_enabled);
+    if cal.summary_enabled {
+        ui.set_auto_advance(false);
+        ui.push();
+        ui.translate(0.0, 4.0);
+        ui.text_line("at", C_DIM);
+        ui.pop();
+        number_u32(ui, ID_CAL_SUM_HOUR, &mut cal.summary_hour, 0, 23, 24.0, 56.0);
+        ui.push();
+        ui.translate(84.0, 4.0);
+        ui.text_line(":", C_DIM);
+        ui.pop();
+        number_u32(ui, ID_CAL_SUM_MIN, &mut cal.summary_minute, 0, 59, 96.0, 56.0);
+        ui.push();
+        ui.translate(158.0, 4.0);
+        ui.text_line("(local time — tomorrow's agenda)", C_DIM);
+        ui.pop();
+        ui.set_auto_advance(true);
+        ui.advance_cursor(28.0);
+    }
+    let _ = content_w;
+}
+
+fn draw_appearance(ui: &mut UiContext, state: &mut SettingsState) {
+    ui.text("Appearance:");
+    ui.set_auto_advance(false);
+    ui.push();
+    ui.translate(0.0, 4.0);
+    ui.text_line("Tray icon", C_DIM);
+    ui.pop();
+    let sel = match state.tray_icon_style {
+        TrayIconStyle::Auto => 0,
+        TrayIconStyle::Light => 1,
+        TrayIconStyle::Dark => 2,
+    };
+    ui.push();
+    ui.translate(70.0, 0.0);
+    ui.dropdown(DD_TRAY, TRAY_OPTIONS, sel, Some(160.0));
+    ui.pop();
+    ui.set_auto_advance(true);
+    ui.advance_cursor(28.0);
+    if cfg!(target_os = "macos") {
+        ui.text_line("(macOS handles tray inversion automatically)", C_DIM);
+        ui.advance_cursor(18.0);
+    }
+    ui.text_line(
+        "Plasma users: if auto-detect picks the wrong variant, choose it here.",
+        C_DIM,
+    );
+    ui.advance_cursor(18.0);
+}
+
+/// Apply a dropdown selection to the matching state field, decoded from the id
+/// namespaces above.
+fn apply_dropdown(state: &mut SettingsState, id: u64, idx: usize) {
+    if id == DD_TRAY {
+        state.tray_icon_style = match idx {
+            1 => TrayIconStyle::Light,
+            2 => TrayIconStyle::Dark,
+            _ => TrayIconStyle::Auto,
+        };
+    } else if id >= DD_ACTION_BASE {
+        if let Some(r) = state.rules.get_mut((id - DD_ACTION_BASE) as usize) {
+            r.action_idx = idx;
+        }
+    } else if id >= DD_SOUND_BASE {
+        if let Some(r) = state.rules.get_mut((id - DD_SOUND_BASE) as usize) {
+            r.sound_idx = idx;
+        }
+    } else if id >= DD_STATUS_BASE {
+        if let Some(r) = state.rules.get_mut((id - DD_STATUS_BASE) as usize) {
+            r.status_idx = idx;
+        }
+    } else if id >= DD_SERVER_BASE
+        && let Some(r) = state.rules.get_mut((id - DD_SERVER_BASE) as usize)
+    {
+        r.server_idx = idx;
+    }
+}
+
+// ── Small layout helpers ───────────────────────────────────────────────
+
+/// A section heading in the title font. `push`/`pop` scopes the larger font,
+/// but the auto-advance a `text()` verb would do is discarded by `pop` (it
+/// mutates the pushed transform), so we advance the outer cursor explicitly.
+fn heading(ui: &mut UiContext, title: &str) {
+    ui.push();
+    ui.font_size(18.0);
+    ui.text_line(title, C_TEXT);
+    ui.pop();
+    ui.advance_cursor(24.0);
+}
+
+/// A horizontal separator with vertical breathing room around it.
+fn section_sep(ui: &mut UiContext) {
+    gap(ui, 8.0);
+    ui.separator();
+    gap(ui, 4.0);
+}
+
+/// Advance the vertical cursor by `dy` without drawing anything.
+fn gap(ui: &mut UiContext, dy: f32) {
+    ui.advance_cursor(dy);
+}
+
+/// One `label: [text input]` row on a single line.
+fn labeled_input(
+    ui: &mut UiContext,
+    label: &str,
+    label_w: f32,
+    id: FocusId,
+    buf: &mut String,
+    hint: &str,
+    field_w: f32,
+) {
+    ui.set_auto_advance(false);
+    ui.push();
+    ui.translate(0.0, 4.0);
+    ui.text_line(label, C_DIM);
+    ui.pop();
+    ui.push();
+    ui.translate(label_w, 0.0);
+    ui.text_input(id, buf, hint, Some(field_w));
+    ui.pop();
+    ui.set_auto_advance(true);
+    ui.advance_cursor(28.0);
+}
+
+/// A `number_input` bound to a `u32` field, placed at horizontal offset `x`
+/// within the current (auto-advance-disabled) row.
+fn number_u32(ui: &mut UiContext, id: FocusId, value: &mut u32, min: u32, max: u32, x: f32, w: f32) {
+    let mut v = *value as f64;
+    ui.push();
+    ui.translate(x, 0.0);
+    if ui.number_input(id, &mut v, min as f64, max as f64, 1.0, 0, Some(w)) {
+        *value = (v.round() as i64).clamp(min as i64, max as i64) as u32;
+    }
+    ui.pop();
+}
+
 /// Flatten the per-server calendar advertisements into a single list,
-/// attributing each entry to the server that sent it. Order matches the
-/// order servers appear in the config.
+/// attributing each entry to the server that sent it.
 fn collect_server_feeds(
     servers: &[crate::config::Server],
     connection_status: &HashMap<String, ConnectionState>,
@@ -1051,251 +1498,6 @@ fn kind_pretty(kind: &str) -> &'static str {
         KIND_ICS_FILE => "ICS File",
         _ => "calendar",
     }
-}
-
-fn draw_appearance(ui: &mut egui::Ui, state: &mut SettingsState) {
-    ui.label("Appearance:");
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label("Tray icon:");
-
-        let label = match state.tray_icon_style {
-            TrayIconStyle::Auto => "Auto",
-            TrayIconStyle::Light => "For light panel",
-            TrayIconStyle::Dark => "For dark panel",
-        };
-
-        egui::ComboBox::from_id_salt("tray_icon_style")
-            .selected_text(label)
-            .width(180.0)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut state.tray_icon_style, TrayIconStyle::Auto, "Auto")
-                    .on_hover_text(
-                        "Detect the desktop color-scheme automatically. Works on \
-                         most modern desktops via the XDG portal.",
-                    );
-                ui.selectable_value(
-                    &mut state.tray_icon_style,
-                    TrayIconStyle::Light,
-                    "For light panel",
-                )
-                .on_hover_text("Force the dark icon (drawn on a light panel).");
-                ui.selectable_value(
-                    &mut state.tray_icon_style,
-                    TrayIconStyle::Dark,
-                    "For dark panel",
-                )
-                .on_hover_text("Force the light icon (drawn on a dark panel).");
-            });
-
-        if cfg!(target_os = "macos") {
-            ui.weak("(macOS handles tray inversion automatically)");
-        }
-    });
-    ui.add_space(2.0);
-    ui.weak(
-        "Plasma users: if the auto-detected variant doesn't match your panel, \
-         pick the right one explicitly here.",
-    );
-}
-
-fn draw_calendar(ui: &mut egui::Ui, state: &mut SettingsState) {
-    ui.label("Calendar:");
-
-    // Show what each connected server is pushing on its end. Display
-    // only — there's nothing for the user to *change* about the remote
-    // configuration here, but knowing it's happening prevents the
-    // "calendar integration is unchecked but I'm still getting events"
-    // confusion.
-    if !state.server_feeds.is_empty() {
-        let local_fp = state.calendar.as_ref().and_then(|c| c.fingerprint());
-        ui.group(|ui| {
-            ui.horizontal(|ui| {
-                ui.strong("Server-side calendar feeds");
-                ui.weak(format!("({})", state.server_feeds.len()));
-            });
-            for feed in &state.server_feeds {
-                ui.horizontal(|ui| {
-                    ui.label(format!(
-                        "• {} — {} ({})",
-                        feed.server_label,
-                        feed.label,
-                        kind_pretty(&feed.kind),
-                    ));
-                    ui.weak(format!("id: {}", feed.fingerprint));
-                });
-                if let Some(ref local) = local_fp {
-                    if local == &feed.fingerprint {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(220, 180, 60),
-                            "  ⚠ Same calendar as your local config — \
-                             you'll see every reminder twice. Consider \
-                             disabling local calendar reminders below.",
-                        );
-                    } else {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(220, 180, 60),
-                            "  ⚠ Different from your local calendar — \
-                             you'll receive reminders from BOTH calendars. \
-                             Disable one to avoid noise.",
-                        );
-                    }
-                }
-            }
-            if local_fp.is_none() && state.calendar.is_some() {
-                ui.weak(
-                    "Local calendar source is incomplete; can't compare \
-                     fingerprints yet.",
-                );
-            }
-        });
-        ui.add_space(4.0);
-    }
-
-    let mut enabled = state.calendar.is_some();
-    if ui
-        .checkbox(&mut enabled, "Enable calendar reminders")
-        .on_hover_text(
-            "Watch a calendar and produce notifications from its VALARMs. \
-             Applies on next daemon restart.",
-        )
-        .changed()
-    {
-        if enabled {
-            state.calendar = Some(CalendarEntry::default());
-        } else {
-            state.calendar = None;
-        }
-    }
-
-    let Some(cal) = state.calendar.as_mut() else {
-        return;
-    };
-
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label("Source:");
-        // Three radio buttons acting on the same string discriminator.
-        // We use strings rather than an enum here because SettingsState
-        // flattens all possible fields (see `CalendarEntry`), so the
-        // "which variant" selection is just text.
-        ui.radio_value(&mut cal.kind, "caldav".into(), "CalDAV")
-            .on_hover_text("Full CalDAV: works with Fastmail's per-calendar URL + app password.");
-        ui.radio_value(&mut cal.kind, "icsUrl".into(), "ICS URL")
-            .on_hover_text("Public / subscription .ics URL, with optional basic auth.");
-        ui.radio_value(&mut cal.kind, "icsFile".into(), "ICS File")
-            .on_hover_text("Local .ics file. Useful for testing or offline calendars.");
-    });
-
-    ui.add_space(4.0);
-
-    match cal.kind.as_str() {
-        "icsFile" => {
-            ui.horizontal(|ui| {
-                ui.label("File:");
-                let path_edit = egui::TextEdit::singleline(&mut cal.path)
-                    .desired_width(360.0)
-                    .hint_text("/absolute/path/to/calendar.ics");
-                ui.add(path_edit);
-                if ui.button("Browse…").clicked()
-                    && let Some(p) = rfd::FileDialog::new()
-                        .add_filter("iCalendar", &["ics"])
-                        .pick_file()
-                {
-                    cal.path = p.to_string_lossy().into_owned();
-                }
-            });
-        }
-        // CalDAV and ICS URL share the same fields; the only behaviour
-        // difference is which fetcher the daemon constructs, and that's
-        // decided at spawn time via `kind`.
-        _ => {
-            ui.horizontal(|ui| {
-                let (label, hint) = if cal.kind == "icsUrl" {
-                    ("URL:", "https://example.com/cal.ics")
-                } else {
-                    (
-                        "Endpoint:",
-                        "https://caldav.fastmail.com/dav/calendars/user/you@example.com/<uuid>/",
-                    )
-                };
-                ui.label(label);
-                ui.add(
-                    egui::TextEdit::singleline(&mut cal.endpoint)
-                        .desired_width(420.0)
-                        .hint_text(hint),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.label("User:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut cal.user)
-                        .desired_width(240.0)
-                        .hint_text(if cal.kind == "icsUrl" {
-                            "(optional)"
-                        } else {
-                            "email"
-                        }),
-                );
-                ui.label("Password:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut cal.password)
-                        .desired_width(200.0)
-                        .password(true)
-                        .hint_text("app-specific password"),
-                );
-            });
-        }
-    }
-
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label("Look ahead:");
-        ui.add(
-            egui::DragValue::new(&mut cal.horizon_hours)
-                .range(1..=720)
-                .speed(1.0),
-        );
-        ui.label("h");
-        ui.add_space(8.0);
-        ui.label("Refresh every:");
-        ui.add(
-            egui::DragValue::new(&mut cal.refresh_minutes)
-                .range(1..=240)
-                .speed(1.0),
-        );
-        ui.label("min");
-        ui.add_space(8.0);
-        ui.label("Snooze duration:");
-        ui.add(
-            egui::DragValue::new(&mut cal.snooze_hours)
-                .range(1..=24)
-                .speed(1.0),
-        );
-        ui.label("h");
-    });
-
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.checkbox(&mut cal.summary_enabled, "Daily summary");
-        ui.add_enabled_ui(cal.summary_enabled, |ui| {
-            ui.label("at");
-            ui.add(
-                egui::DragValue::new(&mut cal.summary_hour)
-                    .range(0..=23)
-                    .speed(1.0)
-                    .custom_formatter(|n, _| format!("{:02}", n as u32)),
-            );
-            ui.label(":");
-            ui.add(
-                egui::DragValue::new(&mut cal.summary_minute)
-                    .range(0..=59)
-                    .speed(1.0)
-                    .custom_formatter(|n, _| format!("{:02}", n as u32)),
-            );
-            ui.weak("(local time — tomorrow's agenda)");
-        });
-    });
 }
 
 fn apply_autostart_from_state(state: &SettingsState) {

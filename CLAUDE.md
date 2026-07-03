@@ -58,7 +58,7 @@ crates/
   calendar/  — CalDAV-based calendar reminder source
 bin/
   server/    — headless WebSocket+HTTP server (used in Docker)
-  daemon/    — desktop GUI daemon (winit + wgpu + tray-icon + egui settings)
+  daemon/    — desktop GUI daemon (winit + wgpu + tray-icon + wgpu-gameui UI)
 ios/                   — iOS app (Swift, separate from the Rust workspace)
 packages/notify-client — TypeScript client SDK
 ```
@@ -67,10 +67,12 @@ packages/notify-client — TypeScript client SDK
 
 **Stack:**
 - `winit` — windowing and event loop
-- `wgpu` — GPU rendering (custom batched 2D renderer with WGSL shaders)
-- `fontdue` — glyph atlas / text rendering
+- `wgpu` — GPU rendering
+- `wgpu-gameui` — shared immediate-mode UI library (render-only `DrawList` +
+  `UiRenderer` with its own glyph/image atlas). Drives ALL three windows: popup
+  toasts, notification center, and the settings form. Path dep on
+  `../../serialexp/wgpu-gameui`; wgpu/winit versions match it exactly.
 - `tray-icon` + `muda` — system tray (requires GTK on Linux)
-- `egui` — settings window UI
 - `axum` — local HTTP server (`:9876/notify`, `/center` endpoints)
 - `tokio-tungstenite` — WebSocket client (per-server reconnecting, Bearer auth)
 
@@ -84,19 +86,22 @@ when the window is hidden.
 - `client.rs` — WebSocket client with reconnection
 - `server.rs` — local axum HTTP server
 - `tray.rs` — system tray icon + menu
-- `card.rs` — notification card layout/rendering
-- `center.rs` — notification center panel
+- `ui.rs` — gameui integration layer: the shared `UiHost` (one `UiRenderer` +
+  glyph/image atlas for every window), `render_surface` / `render_surface_layers`
+  (clear + composite a `DrawList` / `LayerStack`), and `settings_theme`.
+- `card.rs` — notification card layout/rendering (builds a `DrawList`)
+- `center.rs` — notification center panel (builds a `DrawList`)
 - `store.rs` — persisted notification store
 - `config.rs` — config types + JSON load/save
-- `settings.rs` — egui settings window
-- `icon.rs` — base64/file/URL icon loading + GPU upload
-- `font.rs` — glyph atlas (embeds `bin/daemon/fonts/Hack-Regular.ttf`)
+- `settings.rs` — settings form on gameui `UiContext` verbs (text_input /
+  dropdown / checkbox / radio_group / number_input / scroll) over a `LayerStack`
+  so dropdown option lists float in a popup layer; winit events feed `InputState`
+- `icon.rs` — base64/file/URL icon loading + decode to `RgbaImage`
 - `sound.rs` — embedded sound playback (rodio)
 - `protocol.rs` — WebSocket message envelope types
 - `rules.rs` — notification rule matching
 - `autostart.rs` — login-item / autostart integration
 - `gpu.rs` — wgpu device/surface init (PostMultiplied alpha on macOS)
-- `renderer.rs` — batched 2D renderer (solid + textured + text)
 - `theme.rs` — desktop color-scheme detection (XDG portal → KDE → GNOME)
   used by the tray to pick between the light/dark icon variants
 

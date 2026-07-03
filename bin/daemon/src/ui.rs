@@ -14,7 +14,10 @@
 
 use std::collections::HashSet;
 
-use wgpu_gameui::{DrawList, FontHandle, FontSystemHandle, UiRenderer, load_font_bytes, register_bundled_fonts, shared_font_system};
+use wgpu_gameui::{
+    DrawList, FontHandle, FontSystemHandle, LayerStack, Theme, UiRenderer, load_font_bytes,
+    register_bundled_fonts, shared_font_system,
+};
 
 use crate::gpu::{GpuContext, WindowSurface};
 
@@ -147,10 +150,94 @@ pub fn render_surface(
     output.present();
 }
 
+/// Like [`render_surface`], but composites a whole [`LayerStack`] (base list +
+/// modal/popup/dropdown layers) instead of a single `DrawList`. The settings
+/// window uses this so its dropdown option lists draw in a floating popup layer
+/// above the form.
+pub fn render_surface_layers(
+    host: &mut UiHost,
+    gpu: &GpuContext,
+    surface: &WindowSurface,
+    scale: f32,
+    clear_color: wgpu::Color,
+    layers: &LayerStack,
+) {
+    let output = match surface.surface.get_current_texture() {
+        Ok(t) => t,
+        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => return,
+        Err(e) => {
+            tracing::error!("Surface error: {e}");
+            return;
+        }
+    };
+    let view = output
+        .texture
+        .create_view(&wgpu::TextureViewDescriptor::default());
+
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ui-layers-encoder"),
+        });
+
+    // Clear pass — gameui's pipelines use LoadOp::Load, so we own the clear.
+    {
+        let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ui-layers-clear"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear_color),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+    }
+
+    host.renderer.render_layers(
+        &gpu.device,
+        &gpu.queue,
+        &mut encoder,
+        &view,
+        surface.size,
+        scale,
+        layers,
+    );
+
+    gpu.queue.submit(std::iter::once(encoder.finish()));
+    output.present();
+}
+
 /// Convert a winit physical cursor position to logical pixels, matching the
 /// coordinate space of the `DrawList` (and therefore all hit-test geometry).
 /// The old renderer hit-tested physical coords against logical geometry, which
 /// silently broke on HiDPI; doing the divide here fixes that.
 pub fn logical_cursor(physical: (f64, f64), scale: f64) -> (f64, f64) {
     (physical.0 / scale, physical.1 / scale)
+}
+
+/// Build the compact dark [`Theme`] used by the settings window. gameui's
+/// default theme is sized for game menus (44px buttons, 40px inputs); the
+/// settings form needs denser rows, so we start from the default palette and
+/// shrink the metrics. `animation_duration = 0.0` makes hover/press transitions
+/// instant, so the window only needs to redraw on input (no continuous repaint).
+pub fn settings_theme(font: FontHandle) -> Theme {
+    let mut t = Theme::default();
+    t.font = Some(font);
+    t.background = [0.12, 0.12, 0.14, 1.0];
+    t.panel = [0.149, 0.149, 0.172, 1.0]; // 38,38,44 — the settings panel fill
+    t.panel_border = [0.25, 0.25, 0.32, 1.0];
+    t.font_size = 14.0;
+    t.font_size_title = 20.0;
+    t.padding = 8.0;
+    t.spacing = 6.0;
+    t.border_radius = 4.0;
+    t.button_height = 26.0;
+    t.input_height = 24.0;
+    t.animation_duration = 0.0;
+    t
 }

@@ -77,11 +77,6 @@ struct App {
 
     // Settings window
     settings: Option<settings::SettingsWindow>,
-    // Deadline at which the settings window wants its next egui frame
-    // (cursor blink, hover animations). `None` means "no timed repaint
-    // pending — wake on input only". Drives the event loop's WaitUntil so
-    // an open settings window doesn't busy-redraw a CPU core.
-    settings_repaint_at: Option<Instant>,
 
     // Connection tracking
     connections: ConnectionMap,
@@ -209,7 +204,6 @@ impl App {
             store,
             center: None,
             settings: None,
-            settings_repaint_at: None,
             connections,
             client_handles,
             core,
@@ -938,11 +932,6 @@ impl App {
             return;
         }
 
-        let gpu = match &self.gpu {
-            Some(g) => g,
-            None => return,
-        };
-
         // Snapshot connection status for settings display
         let connection_status: HashMap<String, ConnectionState> = {
             let connections = self.connections.clone();
@@ -952,9 +941,15 @@ impl App {
             })
         };
 
+        let (gpu, host) = match (&self.gpu, &self.ui) {
+            (Some(g), Some(h)) => (g, h),
+            _ => return,
+        };
+
         let settings = settings::SettingsWindow::new(
             event_loop,
             gpu,
+            host,
             &self.config,
             &connection_status,
             self.connections.clone(),
@@ -962,11 +957,16 @@ impl App {
         );
 
         self.settings = Some(settings);
+        // Paint the first frame (don't rely on the platform's initial expose).
+        if let Some(settings) = &self.settings {
+            settings.window.request_redraw();
+        }
         info!("Settings window opened");
     }
 
     fn handle_settings_window_event(&mut self, event: WindowEvent) {
-        // Let egui handle the event first
+        // Feed the event into the gameui InputState; returns whether it changed
+        // input (so we know to schedule a redraw for hover/focus updates).
         let consumed = if let Some(settings) = &mut self.settings {
             settings.on_window_event(&event)
         } else {
@@ -976,7 +976,6 @@ impl App {
         match &event {
             WindowEvent::CloseRequested => {
                 self.settings = None;
-                self.settings_repaint_at = None;
                 info!("Settings window closed");
             }
             WindowEvent::Resized(size) => {
@@ -984,18 +983,18 @@ impl App {
                     && let Some(settings) = &mut self.settings
                 {
                     settings.surface.resize(gpu, size.width, size.height);
+                    settings.window.request_redraw();
                 }
             }
             WindowEvent::RedrawRequested => {
-                if let Some(gpu) = &self.gpu
-                    && let Some(settings) = &mut self.settings
+                // Render with the shared UiHost (renderer + atlas) plus the
+                // window's own state/input/theme/layers. gameui is immediate
+                // mode with instant animations, so no repaint deadline is
+                // needed — we redraw only in response to input.
+                if let (Some(gpu), Some(host), Some(settings)) =
+                    (&self.gpu, &mut self.ui, &mut self.settings)
                 {
-                    // egui tells us how long until it next needs a frame
-                    // (cursor blink, hover fades). Translate that into a
-                    // wake deadline so about_to_wait can WaitUntil rather
-                    // than redrawing continuously.
-                    let delay = settings.render(gpu);
-                    self.settings_repaint_at = Self::settings_repaint_deadline(delay);
+                    settings.render(host, gpu);
                 }
                 // Check if settings window produced a result
                 let result = self.settings.as_mut().and_then(|s| s.take_result());
@@ -1007,30 +1006,18 @@ impl App {
                         settings::SettingsResult::Cancel => {}
                     }
                     self.settings = None;
-                    self.settings_repaint_at = None;
                     info!("Settings window closed");
                 }
             }
             _ => {
-                // egui already handled it above
-                if consumed {
-                    self.needs_redraw = true;
+                // Any input that changed state → repaint so hover/focus/caret
+                // reflect it (there's no continuous animation loop).
+                if consumed
+                    && let Some(settings) = &self.settings
+                {
+                    settings.window.request_redraw();
                 }
             }
-        }
-    }
-
-    /// Translate egui's requested repaint delay into an absolute wake
-    /// deadline for the event loop. `Duration::ZERO` → repaint immediately
-    /// (deadline is now). A `MAX` / very large delay means "no animation
-    /// pending, wake on input"; we return `None` both to signal that and to
-    /// avoid the overflow panic of `Instant::now() + Duration::MAX`.
-    fn settings_repaint_deadline(delay: std::time::Duration) -> Option<Instant> {
-        const MAX_SCHEDULED: std::time::Duration = std::time::Duration::from_secs(3600);
-        if delay >= MAX_SCHEDULED {
-            None
-        } else {
-            Some(Instant::now() + delay)
         }
     }
 
@@ -1657,9 +1644,10 @@ impl ApplicationHandler<AppEvent> for App {
         }
 
         // Decide how long to sleep. Default: block until the next OS event —
-        // no busy polling. Time-based work (popup auto-expiry, egui cursor
-        // blink) folds in a `WaitUntil` deadline so we wake exactly when
-        // needed instead of redrawing every frame.
+        // no busy polling. Time-based work (popup auto-expiry) folds in a
+        // `WaitUntil` deadline so we wake exactly when needed instead of
+        // redrawing every frame. (The settings window is immediate-mode with
+        // instant animations, so it only redraws in response to input.)
         let now = Instant::now();
         let mut deadline: Option<Instant> = None;
 
@@ -1672,20 +1660,6 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             } else {
                 let at = now + remaining;
-                deadline = Some(deadline.map_or(at, |e| e.min(at)));
-            }
-        }
-
-        // Settings (egui) timed repaints: text-cursor blink, hover fades.
-        // Due => redraw now; otherwise fold the deadline in.
-        if self.settings.is_some()
-            && let Some(at) = self.settings_repaint_at
-        {
-            if at <= now {
-                if let Some(settings) = &self.settings {
-                    settings.window.request_redraw();
-                }
-            } else {
                 deadline = Some(deadline.map_or(at, |e| e.min(at)));
             }
         }
