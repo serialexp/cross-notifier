@@ -20,7 +20,7 @@ use serde::Deserialize;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
-use crate::alertmanager::AlertmanagerWebhook;
+use crate::alertmanager::{self, AlertmanagerWebhook, PostableAlert};
 use crate::device::{Device, Platform};
 use crate::openapi;
 use crate::protocol::{
@@ -35,6 +35,10 @@ pub fn router(state: CoreState) -> Router {
     Router::new()
         .route("/notify", post(handle_notify))
         .route("/notify/alertmanager", post(handle_alertmanager_notify))
+        .route(
+            "/notify/alertmanager/api/v2/alerts",
+            post(handle_alertmanager_v2_alerts),
+        )
         .route("/notify/{id}/wait", get(handle_wait))
         .route("/ws", get(handle_ws))
         .route(
@@ -235,6 +239,57 @@ async fn handle_alertmanager_notify(
     );
 
     broadcast_and_push(&state, n).await;
+    StatusCode::ACCEPTED.into_response()
+}
+
+/// Accepts the Alertmanager **v2 push API** (`POST /api/v2/alerts`) — the
+/// format Grafana sends when cross-notifier is configured as an *external
+/// Alertmanager*. Grafana appends `/api/v2/alerts` to the base URL you enter,
+/// so a base of `…/notify/alertmanager` lands here.
+///
+/// The body is a JSON array of postable alerts (a different shape from the
+/// webhook receiver format at `/notify/alertmanager`). Each alert becomes one
+/// notification, deduplicated by label fingerprint so Grafana's periodic
+/// re-sends update the existing notification rather than stack a new one.
+/// An empty array is a valid no-op (Grafana sends these when nothing fires).
+async fn handle_alertmanager_v2_alerts(
+    State(state): State<CoreState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !check_auth(&headers, state.secret()) {
+        return unauthorized();
+    }
+
+    let alerts: Vec<PostableAlert> = match serde_json::from_slice(&body) {
+        Ok(a) => a,
+        Err(e) => {
+            warn!("alertmanager v2 alerts decode failed: {e}");
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("invalid alertmanager v2 alerts payload: {e}"),
+            )
+                .into_response();
+        }
+    };
+
+    let notifications = alertmanager::postable_alerts_to_notifications(&alerts, chrono::Utc::now());
+    debug!(
+        received = alerts.len(),
+        emitted = notifications.len(),
+        "processed alertmanager v2 alerts batch"
+    );
+
+    for n in notifications {
+        debug!(
+            id = %n.id,
+            title = %n.title,
+            status = %n.status,
+            "translated alertmanager v2 alert to notification"
+        );
+        broadcast_and_push(&state, n).await;
+    }
+
     StatusCode::ACCEPTED.into_response()
 }
 

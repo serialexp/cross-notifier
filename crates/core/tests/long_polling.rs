@@ -533,6 +533,92 @@ async fn alertmanager_webhook_rejects_empty_payload() {
     assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
 }
 
+// --- /notify/alertmanager/api/v2/alerts end-to-end ---------------------
+//
+// The Alertmanager v2 push API path that Grafana uses as an external
+// Alertmanager (it appends `/api/v2/alerts` to the configured base URL).
+// The body is a flat JSON array of postable alerts. Translation is unit-
+// tested in `crates/core/src/alertmanager.rs`; these prove the extra route
+// is wired, auth is enforced, and the batch fans out over the WS broadcast.
+
+/// A representative v2 firing alert array. `endsAt` is far in the future so
+/// the alert reads as firing regardless of the wall clock at test time.
+fn v2_firing_payload() -> serde_json::Value {
+    json!([{
+        "labels": {"alertname": "DiskFull", "severity": "page", "instance": "db-1"},
+        "annotations": {
+            "summary": "Disk usage on db-1 above 90%",
+            "description": "data dir at 91% — restore disk before WAL backs up"
+        },
+        "startsAt": "2025-05-11T12:00:00Z",
+        "endsAt": "2999-01-01T00:00:00Z",
+        "generatorURL": "https://grafana.example.com/alerting/grafana/abc/view"
+    }])
+}
+
+#[tokio::test]
+async fn grafana_v2_alerts_broadcasts_translated_notification() {
+    let h = spawn().await;
+    let (_sink, mut stream) = connect_ws(&h.base, "ops-laptop").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let client = reqwest::Client::new();
+    let resp = bearer(client.post(format!("{}/notify/alertmanager/api/v2/alerts", h.base)))
+        .json(&v2_firing_payload())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+
+    let n = read_notification(&mut stream).await;
+    assert_eq!(n.source, "alertmanager");
+    assert_eq!(n.title, "Disk usage on db-1 above 90%");
+    assert_eq!(n.status, "error");
+    assert!(n.id.starts_with("am-"), "id missing prefix: {}", n.id);
+    let labels: Vec<&str> = n.actions.iter().map(|a| a.label.as_str()).collect();
+    assert_eq!(labels, vec!["Open source"]);
+}
+
+#[tokio::test]
+async fn grafana_v2_alerts_requires_auth() {
+    let h = spawn().await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{}/notify/alertmanager/api/v2/alerts", h.base))
+        .json(&v2_firing_payload())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn grafana_v2_alerts_rejects_malformed_json() {
+    let h = spawn().await;
+    let client = reqwest::Client::new();
+    let resp = bearer(client.post(format!("{}/notify/alertmanager/api/v2/alerts", h.base)))
+        .header("content-type", "application/json")
+        .body("[not actually json]")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn grafana_v2_alerts_accepts_empty_array() {
+    // Grafana sends an empty array when nothing is firing. That's a valid
+    // no-op: accept it, broadcast nothing.
+    let h = spawn().await;
+    let client = reqwest::Client::new();
+    let resp = bearer(client.post(format!("{}/notify/alertmanager/api/v2/alerts", h.base)))
+        .json(&json!([]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+}
+
 // Prevent unused-import warnings for the `Action` re-export when the list grows.
 #[allow(dead_code)]
 fn _uses() -> Action {

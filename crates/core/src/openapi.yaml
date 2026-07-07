@@ -147,6 +147,66 @@ paths:
             notification could be derived.
         "401": { $ref: "#/components/responses/Unauthorized" }
 
+  /notify/alertmanager/api/v2/alerts:
+    post:
+      tags: [notify]
+      summary: Accept Alertmanager v2 push alerts (Grafana external Alertmanager)
+      description: |
+        Accepts the Alertmanager **v2 push API** payload (`POST
+        /api/v2/alerts`). This is what Grafana sends when cross-notifier is
+        configured as an *external Alertmanager*: Grafana appends
+        `/api/v2/alerts` to the base URL you enter, so pointing it at
+        `…/notify/alertmanager` results in POSTs to this path.
+
+        Unlike the webhook receiver at `POST /notify/alertmanager` (a
+        pre-grouped object), the body here is a flat JSON **array** of
+        postable alerts. Each alert becomes one notification.
+
+        Translation summary (full mapping in
+        `crates/core/src/alertmanager.rs`):
+          - `endsAt` in the past → resolved → cross-notifier
+            `status: "success"` (message leads with `Resolved.`)
+          - firing + `labels.severity: "page"` or `"critical"` →
+            `status: "error"`
+          - firing + `labels.severity: "warning"` → `status: "warning"`
+          - other firing → `status: "info"`
+
+        Each alert's label set is hashed into a short stable notification
+        id (`am-<chars>`) so Grafana's periodic re-sends update the existing
+        notification rather than stacking; the resolved re-send (same
+        labels) collapses onto it.
+
+        Wire format reference:
+          https://prometheus.io/docs/alerting/latest/alerts_api/
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              description: |
+                Alertmanager v2 postable-alert array. The schema is owned by
+                Prometheus; only the fields cross-notifier reads are
+                documented here.
+              items:
+                type: object
+                properties:
+                  labels: { type: object, additionalProperties: { type: string } }
+                  annotations: { type: object, additionalProperties: { type: string } }
+                  startsAt: { type: string, format: date-time }
+                  endsAt: { type: string, format: date-time }
+                  generatorURL: { type: string, format: uri }
+      responses:
+        "202":
+          description: |
+            Accepted. Every displayable alert in the array was translated
+            and broadcast to WebSocket subscribers (and, when push is
+            configured, fanned out to mobile devices). An empty array is a
+            valid no-op.
+        "400":
+          description: Payload was not a valid Alertmanager v2 alerts array.
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
   /notify/{id}/wait:
     get:
       tags: [notify]
