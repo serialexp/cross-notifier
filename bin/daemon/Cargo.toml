@@ -17,10 +17,8 @@ wgpu = "24"
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 
-# Immediate-mode UI (custom wgpu renderer) — shared with other serialexp
-# projects. Use the sibling checkout while developing the fit-content button API;
-# switch back to the published version after the next gameui release.
-wgpu-gameui = { path = "../../../serialexp/wgpu-gameui" }
+# Immediate-mode UI (custom wgpu renderer) — shared with other serialexp projects.
+wgpu-gameui = "0.3.0"
 
 # Async runtime & networking
 tokio = { version = "1", features = ["full"] }
