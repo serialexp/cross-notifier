@@ -19,8 +19,8 @@ use winit::window::{Window, WindowAttributes};
 
 use wgpu_gameui::layout::{CrossAlign, HStack, LayoutNode, NodeId, Rect, StackChild};
 use wgpu_gameui::{
-    ClickTracker, DragTracker, FocusId, InputState, LayerStack, ManualNav, StyleResolver, Theme,
-    UiContext, UiState,
+    ClickTracker, DragTracker, FocusId, InputState, LayerStack, ManualNav, RenderStats,
+    StyleResolver, Theme, UiContext, UiState,
 };
 
 use crate::app::AppEvent;
@@ -480,6 +480,8 @@ pub struct SettingsWindow {
     /// Content height measured last frame, used to size the scrollbar this
     /// frame (a one-frame lag is imperceptible and avoids a measure pass).
     last_content_height: f32,
+    /// Last renderer counters, available to developer diagnostics and captures.
+    render_stats: Option<RenderStats>,
     result: Option<SettingsResult>,
     connections: ConnectionMap,
     event_proxy: EventLoopProxy<AppEvent>,
@@ -527,6 +529,7 @@ impl SettingsWindow {
             clicks: ClickTracker::new(),
             start: Instant::now(),
             last_content_height: 2000.0,
+            render_stats: None,
             result: None,
             connections,
             event_proxy,
@@ -688,6 +691,7 @@ impl SettingsWindow {
             result,
             event_proxy,
             last_content_height,
+            render_stats,
             pending_play_sound,
             ..
         } = self;
@@ -735,7 +739,7 @@ impl SettingsWindow {
         }
         ui_state.end_frame();
 
-        crate::ui::render_surface_layers(
+        *render_stats = crate::ui::render_surface_layers(
             host,
             gpu,
             &self.surface,
@@ -1237,7 +1241,8 @@ fn draw_calendar(ui: &mut UiContext, state: &mut SettingsState, content_w: f32) 
         );
         ui.advance_cursor(18.0);
         for feed in &state.server_feeds {
-            ui.text_line(
+            wrapped_line(
+                ui,
                 &format!(
                     "• {} — {} ({})   id: {}",
                     feed.server_label,
@@ -1246,24 +1251,24 @@ fn draw_calendar(ui: &mut UiContext, state: &mut SettingsState, content_w: f32) 
                     feed.fingerprint
                 ),
                 C_DIM,
+                content_w,
             );
-            ui.advance_cursor(18.0);
             if let Some(local) = &local_fp {
                 let msg = if local == &feed.fingerprint {
                     "  ⚠ Same calendar as your local config — you'll see every reminder twice."
                 } else {
                     "  ⚠ Different from your local calendar — you'll receive reminders from BOTH."
                 };
-                ui.text_line(msg, C_WARN);
-                ui.advance_cursor(18.0);
+                wrapped_line(ui, msg, C_WARN, content_w);
             }
         }
         if local_fp.is_none() && state.calendar.is_some() {
-            ui.text_line(
+            wrapped_line(
+                ui,
                 "Local calendar source is incomplete; can't compare yet.",
                 C_DIM,
+                content_w,
             );
-            ui.advance_cursor(18.0);
         }
         gap(ui, 2.0);
     }
@@ -1541,6 +1546,12 @@ fn section_sep(ui: &mut UiContext) {
 /// Advance the vertical cursor by `dy` without drawing anything.
 fn gap(ui: &mut UiContext, dy: f32) {
     ui.advance_cursor(dy);
+}
+
+/// Draw wrapping informational text and advance by its actual line-box height.
+fn wrapped_line(ui: &mut UiContext, text: &str, color: [f32; 4], max_width: f32) {
+    let (_, height) = ui.wrapped_text(text, color, max_width);
+    ui.advance_cursor(height.max(ui.current_font().size));
 }
 
 /// One `label: [text input]` row on a single line.

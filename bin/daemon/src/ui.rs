@@ -15,8 +15,8 @@
 use std::collections::HashSet;
 
 use wgpu_gameui::{
-    DrawList, FontHandle, FontSystemHandle, LayerStack, Theme, UiRenderer, load_font_bytes,
-    register_bundled_fonts, shared_font_system,
+    DrawList, FontHandle, FontSystemHandle, LayerStack, RenderStats, Theme, UiRenderer,
+    load_font_bytes, register_bundled_fonts, shared_font_system,
 };
 
 use crate::gpu::{GpuContext, WindowSurface};
@@ -99,13 +99,13 @@ pub fn render_surface(
     scale: f32,
     clear_color: wgpu::Color,
     list: &DrawList,
-) {
+) -> Option<RenderStats> {
     let output = match surface.surface.get_current_texture() {
         Ok(t) => t,
-        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => return,
+        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => return None,
         Err(e) => {
             tracing::error!("Surface error: {e}");
-            return;
+            return None;
         }
     };
     let view = output
@@ -136,7 +136,7 @@ pub fn render_surface(
         });
     }
 
-    host.renderer.render(
+    let stats = host.renderer.render(
         &gpu.device,
         &gpu.queue,
         &mut encoder,
@@ -148,6 +148,7 @@ pub fn render_surface(
 
     gpu.queue.submit(std::iter::once(encoder.finish()));
     output.present();
+    Some(stats)
 }
 
 /// Like [`render_surface`], but composites a whole [`LayerStack`] (base list +
@@ -161,13 +162,13 @@ pub fn render_surface_layers(
     scale: f32,
     clear_color: wgpu::Color,
     layers: &LayerStack,
-) {
+) -> Option<RenderStats> {
     let output = match surface.surface.get_current_texture() {
         Ok(t) => t,
-        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => return,
+        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => return None,
         Err(e) => {
             tracing::error!("Surface error: {e}");
-            return;
+            return None;
         }
     };
     let view = output
@@ -198,7 +199,7 @@ pub fn render_surface_layers(
         });
     }
 
-    host.renderer.render_layers(
+    let stats = host.renderer.render_layers(
         &gpu.device,
         &gpu.queue,
         &mut encoder,
@@ -210,6 +211,7 @@ pub fn render_surface_layers(
 
     gpu.queue.submit(std::iter::once(encoder.finish()));
     output.present();
+    Some(stats)
 }
 
 /// Convert a winit physical cursor position to logical pixels, matching the
