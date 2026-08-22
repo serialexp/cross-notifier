@@ -17,6 +17,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes};
 
+use wgpu_gameui::layout::{CrossAlign, HStack, LayoutNode, NodeId, Rect, StackChild};
 use wgpu_gameui::{
     ClickTracker, DragTracker, FocusId, InputState, LayerStack, ManualNav, StyleResolver, Theme,
     UiContext, UiState,
@@ -236,7 +237,10 @@ impl CalendarEntry {
                 if self.endpoint.is_empty() {
                     return None;
                 }
-                Some(calendar_fingerprint(KIND_ICS_URL, &strip_auth(&self.endpoint)))
+                Some(calendar_fingerprint(
+                    KIND_ICS_URL,
+                    &strip_auth(&self.endpoint),
+                ))
             }
             // CalDAV (and any unrecognised kind that the to_config()
             // fallback would treat as CalDAV).
@@ -244,7 +248,10 @@ impl CalendarEntry {
                 if self.endpoint.is_empty() {
                     return None;
                 }
-                Some(calendar_fingerprint(KIND_CALDAV, &strip_auth(&self.endpoint)))
+                Some(calendar_fingerprint(
+                    KIND_CALDAV,
+                    &strip_auth(&self.endpoint),
+                ))
             }
         }
     }
@@ -642,9 +649,7 @@ impl SettingsWindow {
                     }
                 }
                 // winit 0.30 delivers typed characters via `KeyEvent::text`.
-                if pressed
-                    && let Some(text) = &ke.text
-                {
+                if pressed && let Some(text) = &ke.text {
                     for c in text.chars() {
                         if !c.is_control() {
                             self.input.text_input.push(c);
@@ -710,7 +715,7 @@ impl SettingsWindow {
                 &mut ui,
                 state,
                 result,
-                event_proxy,
+                Some(event_proxy),
                 pending_play_sound,
                 logical_w,
                 logical_h,
@@ -766,7 +771,7 @@ fn build_ui(
     ui: &mut UiContext,
     state: &mut SettingsState,
     result: &mut Option<SettingsResult>,
-    event_proxy: &EventLoopProxy<AppEvent>,
+    event_proxy: Option<&EventLoopProxy<AppEvent>>,
     pending_play_sound: &mut Option<String>,
     logical_w: f32,
     logical_h: f32,
@@ -777,67 +782,83 @@ fn build_ui(
     let view_h = (logical_h - bar_h - margin * 2.0).max(0.0);
 
     // ── Fixed bottom action bar ──
-    ui.push();
-    ui.translate(margin, logical_h - bar_h + 6.0);
-    ui.set_auto_advance(false);
-    {
+    ui.debug_scope("settings.action_bar", |ui| {
         ui.push();
-        if ui.text_button("Save", Some(72.0), Some(28.0)) {
-            apply_autostart_from_state(state);
-            *result = Some(SettingsResult::Save(state.to_config()));
+        ui.translate(margin, logical_h - bar_h + 6.0);
+        ui.set_auto_advance(false);
+        {
+            ui.push();
+            if ui.text_button("Save", Some(72.0), Some(28.0)) {
+                apply_autostart_from_state(state);
+                *result = Some(SettingsResult::Save(state.to_config()));
+            }
+            ui.pop();
+            ui.push();
+            ui.translate(80.0, 0.0);
+            if ui.text_button("Cancel", Some(72.0), Some(28.0)) {
+                *result = Some(SettingsResult::Cancel);
+            }
+            ui.pop();
+            ui.push();
+            ui.translate(view_w - 56.0, 7.0);
+            ui.text_line(&format!("v{}", env!("CARGO_PKG_VERSION")), C_DIM);
+            ui.pop();
         }
+        ui.set_auto_advance(true);
         ui.pop();
-        ui.push();
-        ui.translate(80.0, 0.0);
-        if ui.text_button("Cancel", Some(72.0), Some(28.0)) {
-            *result = Some(SettingsResult::Cancel);
-        }
-        ui.pop();
-        ui.push();
-        ui.translate(view_w - 56.0, 7.0);
-        ui.text_line(&format!("v{}", env!("CARGO_PKG_VERSION")), C_DIM);
-        ui.pop();
-    }
-    ui.set_auto_advance(true);
-    ui.pop();
+    });
 
     // ── Scrollable content ──
     ui.push();
     ui.translate(margin, margin);
     let inner = ui.scroll_begin(Some(view_w), view_h);
     ui.push();
-    ui.translate(inner.x - margin, inner.y - margin);
+    ui.translate(inner.x, inner.y);
     let content_w = view_w - 16.0; // leave room for the scrollbar
     let y0 = ui.cursor()[1];
+    ui.push_debug_scope("settings.scroll_content");
 
+    ui.push_debug_scope("settings.identity");
     heading(ui, "Cross-Notifier Settings");
     gap(ui, 4.0);
-
-    // Client name
     labeled_input(ui, "Name:", 56.0, ID_NAME, &mut state.name, "", 240.0);
+    ui.pop_debug_scope();
 
     section_sep(ui);
+    ui.push_debug_scope("settings.servers");
     draw_servers(ui, state, event_proxy, content_w);
+    ui.pop_debug_scope();
 
     section_sep(ui);
+    ui.push_debug_scope("settings.rules");
     draw_rules(ui, state, pending_play_sound, content_w);
+    ui.pop_debug_scope();
 
     section_sep(ui);
+    ui.push_debug_scope("settings.calendar");
     draw_calendar(ui, state, content_w);
+    ui.pop_debug_scope();
 
     section_sep(ui);
+    ui.push_debug_scope("settings.appearance");
     draw_appearance(ui, state);
+    ui.pop_debug_scope();
 
     section_sep(ui);
+    ui.push_debug_scope("settings.startup");
     ui.text("Startup:");
     state.autostart_enabled = ui.checkbox("Start automatically on login", state.autostart_enabled);
+    ui.pop_debug_scope();
 
     section_sep(ui);
+    ui.push_debug_scope("settings.debug");
     ui.text("Debug:");
     state.debug_font_metrics = ui.checkbox("Show font metrics overlay", state.debug_font_metrics);
+    ui.pop_debug_scope();
 
     gap(ui, 12.0);
     let height = ui.cursor()[1] - y0;
+    ui.pop_debug_scope();
     ui.pop();
     ui.scroll_end();
     ui.pop();
@@ -847,7 +868,7 @@ fn build_ui(
 fn draw_servers(
     ui: &mut UiContext,
     state: &mut SettingsState,
-    event_proxy: &EventLoopProxy<AppEvent>,
+    event_proxy: Option<&EventLoopProxy<AppEvent>>,
     content_w: f32,
 ) {
     ui.text("Notification Servers:");
@@ -867,75 +888,99 @@ fn draw_servers(
         } else {
             C_GRAY
         };
-        let mut x = 0.0;
-        // status dot
-        ui.push();
-        ui.translate(x, 7.0);
-        ui.rounded_rect(10.0, 10.0, 5.0, dot);
-        ui.pop();
-        x += 18.0;
+        let label_size = ui.text_line_size("Label");
+        let url_label_size = ui.text_line_size("URL");
+        let secret_label_size = ui.text_line_size("Secret");
+        let reconnect_size = ui.text_button_size("Reconnect");
 
-        ui.push();
-        ui.translate(x, 4.0);
-        ui.text_line("Label", C_DIM);
-        ui.pop();
-        x += 38.0;
-        ui.push();
-        ui.translate(x, 0.0);
-        ui.text_input(ID_SRV_LABEL + i as u64, &mut state.servers[i].label, "Work", Some(70.0));
-        ui.pop();
-        x += 78.0;
+        const DOT: NodeId = NodeId(1);
+        const LABEL_CAPTION: NodeId = NodeId(2);
+        const LABEL_INPUT: NodeId = NodeId(3);
+        const URL_CAPTION: NodeId = NodeId(4);
+        const URL_INPUT: NodeId = NodeId(5);
+        const SECRET_CAPTION: NodeId = NodeId(6);
+        const SECRET_INPUT: NodeId = NodeId(7);
+        const RECONNECT: NodeId = NodeId(8);
+        const REMOVE: NodeId = NodeId(9);
 
-        ui.push();
-        ui.translate(x, 4.0);
-        ui.text_line("URL", C_DIM);
-        ui.pop();
-        x += 26.0;
-        ui.push();
-        ui.translate(x, 0.0);
-        ui.text_input(
-            ID_SRV_URL + i as u64,
-            &mut state.servers[i].url,
-            "ws://host:9876/ws",
-            Some(180.0),
-        );
-        ui.pop();
-        x += 188.0;
+        let row = HStack::from_children(
+            8.0,
+            [
+                StackChild::fixed(10.0, 10.0)
+                    .align(CrossAlign::Center)
+                    .id(DOT),
+                StackChild::fit(label_size.0, label_size.1)
+                    .align(CrossAlign::Center)
+                    .id(LABEL_CAPTION),
+                StackChild::fixed(70.0, row_h).id(LABEL_INPUT),
+                StackChild::fit(url_label_size.0, url_label_size.1)
+                    .align(CrossAlign::Center)
+                    .id(URL_CAPTION),
+                StackChild::fixed(180.0, row_h).id(URL_INPUT),
+                StackChild::fit(secret_label_size.0, secret_label_size.1)
+                    .align(CrossAlign::Center)
+                    .id(SECRET_CAPTION),
+                StackChild::fixed(90.0, row_h).id(SECRET_INPUT),
+                StackChild::fit(reconnect_size.0, row_h).id(RECONNECT),
+                StackChild::fixed(24.0, row_h).id(REMOVE),
+            ],
+        )
+        .layout(Rect::new(0.0, 0.0, content_w, row_h));
+        let cell = |id| row.get_by_id(id).expect("server row slot");
 
-        ui.push();
-        ui.translate(x, 4.0);
-        ui.text_line("Secret", C_DIM);
-        ui.pop();
-        x += 42.0;
-        ui.push();
-        ui.translate(x, 0.0);
-        ui.password_input(
-            ID_SRV_SECRET + i as u64,
-            &mut state.servers[i].secret,
-            "",
-            Some(90.0),
-        );
-        ui.pop();
-        x += 98.0;
+        ui.draw_in_rect(cell(DOT), false, |ui| {
+            ui.rounded_rect(10.0, 10.0, 5.0, dot);
+        });
+        ui.draw_in_rect(cell(LABEL_CAPTION), false, |ui| {
+            ui.text_line("Label", C_DIM);
+        });
+        ui.draw_in_rect(cell(LABEL_INPUT), false, |ui| {
+            ui.text_input(
+                ID_SRV_LABEL + i as u64,
+                &mut state.servers[i].label,
+                "Work",
+                Some(70.0),
+            );
+        });
+        ui.draw_in_rect(cell(URL_CAPTION), false, |ui| {
+            ui.text_line("URL", C_DIM);
+        });
+        ui.draw_in_rect(cell(URL_INPUT), false, |ui| {
+            ui.text_input(
+                ID_SRV_URL + i as u64,
+                &mut state.servers[i].url,
+                "ws://host:9876/ws",
+                Some(180.0),
+            );
+        });
+        ui.draw_in_rect(cell(SECRET_CAPTION), false, |ui| {
+            ui.text_line("Secret", C_DIM);
+        });
+        ui.draw_in_rect(cell(SECRET_INPUT), false, |ui| {
+            ui.password_input(
+                ID_SRV_SECRET + i as u64,
+                &mut state.servers[i].secret,
+                "",
+                Some(90.0),
+            );
+        });
 
         let url = state.servers[i].url.clone();
         let can_reconnect = !url.is_empty();
-        ui.push();
-        ui.translate(x, 0.0);
-        ui.enabled_scope(can_reconnect, |ui| {
-            if ui.text_button("Reconnect", Some(84.0), Some(24.0)) {
-                let _ = event_proxy.send_event(AppEvent::ReconnectServer { url: url.clone() });
+        ui.draw_in_rect(cell(RECONNECT), false, |ui| {
+            ui.enabled_scope(can_reconnect, |ui| {
+                if ui.text_button("Reconnect", None, Some(row_h))
+                    && let Some(event_proxy) = event_proxy
+                {
+                    let _ = event_proxy.send_event(AppEvent::ReconnectServer { url: url.clone() });
+                }
+            });
+        });
+        ui.draw_in_rect(cell(REMOVE), false, |ui| {
+            if ui.icon_button(wgpu_gameui::PhosphorIcon::X, Some(24.0), Some(row_h)) {
+                to_remove = Some(i);
             }
         });
-        ui.pop();
-        x += 92.0;
-
-        ui.push();
-        ui.translate(x, 0.0);
-        if ui.text_button("X", Some(24.0), Some(24.0)) {
-            to_remove = Some(i);
-        }
-        ui.pop();
 
         ui.set_auto_advance(true);
         ui.advance_cursor(row_h + 2.0);
@@ -957,7 +1002,7 @@ fn draw_servers(
     }
 
     gap(ui, 2.0);
-    if ui.text_button("+ Add Server", Some(120.0), Some(24.0)) {
+    if ui.text_button("+ Add Server", None, Some(24.0)) {
         state.servers.push(ServerEntry {
             label: String::new(),
             url: String::new(),
@@ -1009,91 +1054,110 @@ fn draw_rules(
         // Row 1: If [server] Source [..] [status] Pattern [..]  X
         ui.set_auto_advance(false);
         let mut x = 8.0;
+        let if_w = ui.text_line_size("If:").0;
         ui.push();
         ui.translate(x, 12.0);
         ui.text_line("If:", C_DIM);
         ui.pop();
-        x += 24.0;
+        x += if_w + 8.0;
+        let server_idx = state.rules[i]
+            .server_idx
+            .min(server_refs.len().saturating_sub(1));
+        let server_w = ui.dropdown_size(&server_refs, server_idx).0;
         ui.push();
         ui.translate(x, 6.0);
-        ui.dropdown(
-            DD_SERVER_BASE + i as u64,
-            &server_refs,
-            state.rules[i].server_idx.min(server_refs.len().saturating_sub(1)),
-            Some(100.0),
-        );
+        ui.dropdown(DD_SERVER_BASE + i as u64, &server_refs, server_idx, None);
         ui.pop();
-        x += 108.0;
+        x += server_w + 8.0;
+        let source_w = ui.text_line_size("Source").0;
         ui.push();
         ui.translate(x, 10.0);
         ui.text_line("Source", C_DIM);
         ui.pop();
-        x += 46.0;
+        x += source_w + 8.0;
         ui.push();
         ui.translate(x, 6.0);
-        ui.text_input(ID_RULE_SOURCE + i as u64, &mut state.rules[i].source, "any", Some(70.0));
+        ui.text_input(
+            ID_RULE_SOURCE + i as u64,
+            &mut state.rules[i].source,
+            "any",
+            Some(70.0),
+        );
         ui.pop();
         x += 78.0;
+        let status_w = ui
+            .dropdown_size(STATUS_OPTIONS, state.rules[i].status_idx)
+            .0;
         ui.push();
         ui.translate(x, 6.0);
         ui.dropdown(
             DD_STATUS_BASE + i as u64,
             STATUS_OPTIONS,
             state.rules[i].status_idx,
-            Some(88.0),
+            None,
         );
         ui.pop();
-        x += 96.0;
+        x += status_w + 8.0;
+        let pattern_label_w = ui.text_line_size("Pat").0;
         ui.push();
         ui.translate(x, 10.0);
         ui.text_line("Pat", C_DIM);
         ui.pop();
-        x += 26.0;
+        x += pattern_label_w + 8.0;
         ui.push();
         ui.translate(x, 6.0);
-        ui.text_input(ID_RULE_PATTERN + i as u64, &mut state.rules[i].pattern, "regex", Some(70.0));
+        ui.text_input(
+            ID_RULE_PATTERN + i as u64,
+            &mut state.rules[i].pattern,
+            "regex",
+            Some(70.0),
+        );
         ui.pop();
         x += 78.0;
         ui.push();
         ui.translate(x, 6.0);
-        if ui.text_button("X", Some(24.0), Some(24.0)) {
+        if ui.icon_button(wgpu_gameui::PhosphorIcon::X, Some(24.0), Some(24.0)) {
             to_remove = Some(i);
         }
         ui.pop();
 
         // Row 2: Then [action]  (Normal only) [sound] ...  ▶
         let mut x2 = 8.0;
+        let then_w = ui.text_line_size("Then:").0;
         ui.push();
         ui.translate(x2, 42.0);
         ui.text_line("Then:", C_DIM);
         ui.pop();
-        x2 += 40.0;
+        x2 += then_w + 8.0;
+        let action_w = ui
+            .dropdown_size(ACTION_OPTIONS, state.rules[i].action_idx)
+            .0;
         ui.push();
         ui.translate(x2, 38.0);
         ui.dropdown(
             DD_ACTION_BASE + i as u64,
             ACTION_OPTIONS,
             state.rules[i].action_idx,
-            Some(80.0),
+            None,
         );
         ui.pop();
-        x2 += 88.0;
+        x2 += action_w + 8.0;
 
         if state.rules[i].action_idx == 0 {
+            let sound_idx = state.rules[i]
+                .sound_idx
+                .min(sound_refs.len().saturating_sub(1));
+            let sound_w = ui.dropdown_size(&sound_refs, sound_idx).0;
             ui.push();
             ui.translate(x2, 38.0);
-            ui.dropdown(
-                DD_SOUND_BASE + i as u64,
-                &sound_refs,
-                state.rules[i].sound_idx.min(sound_refs.len().saturating_sub(1)),
-                Some(100.0),
-            );
+            ui.dropdown(DD_SOUND_BASE + i as u64, &sound_refs, sound_idx, None);
             ui.pop();
-            x2 += 108.0;
+            x2 += sound_w + 8.0;
 
+            let browse_w = ui.text_button_size("...").0;
             ui.push();
             ui.translate(x2, 38.0);
-            if ui.text_button("...", Some(30.0), Some(24.0))
+            if ui.text_button("...", None, Some(24.0))
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("Audio", &["wav", "mp3", "ogg", "flac"])
                     .pick_file()
@@ -1102,7 +1166,7 @@ fn draw_rules(
                 state.rules[i].sound_idx = custom_idx;
             }
             ui.pop();
-            x2 += 36.0;
+            x2 += browse_w + 8.0;
 
             // Show the chosen custom file name inline.
             if state.rules[i].sound_idx == custom_idx && !state.rules[i].custom_sound.is_empty() {
@@ -1125,11 +1189,14 @@ fn draw_rules(
             if has_sound {
                 ui.push();
                 ui.translate(x2, 38.0);
-                if ui.text_button("\u{25B6}", Some(28.0), Some(24.0)) {
+                if ui.icon_button(wgpu_gameui::PhosphorIcon::Play, Some(28.0), Some(24.0)) {
                     let name = if state.rules[i].sound_idx == custom_idx {
                         state.rules[i].custom_sound.clone()
                     } else {
-                        sound_opts.get(state.rules[i].sound_idx).cloned().unwrap_or_default()
+                        sound_opts
+                            .get(state.rules[i].sound_idx)
+                            .cloned()
+                            .unwrap_or_default()
                     };
                     *pending_play_sound = Some(name);
                 }
@@ -1145,7 +1212,7 @@ fn draw_rules(
         state.rules.remove(idx);
     }
 
-    if ui.text_button("+ Add Rule", Some(110.0), Some(24.0)) {
+    if ui.text_button("+ Add Rule", None, Some(24.0)) {
         state.rules.push(RuleEntry {
             server_idx: 0,
             source: String::new(),
@@ -1192,7 +1259,10 @@ fn draw_calendar(ui: &mut UiContext, state: &mut SettingsState, content_w: f32) 
             }
         }
         if local_fp.is_none() && state.calendar.is_some() {
-            ui.text_line("Local calendar source is incomplete; can't compare yet.", C_DIM);
+            ui.text_line(
+                "Local calendar source is incomplete; can't compare yet.",
+                C_DIM,
+            );
             ui.advance_cursor(18.0);
         }
         gap(ui, 2.0);
@@ -1239,7 +1309,12 @@ fn draw_calendar(ui: &mut UiContext, state: &mut SettingsState, content_w: f32) 
             ui.pop();
             ui.push();
             ui.translate(40.0, 0.0);
-            ui.text_input(ID_CAL_PATH, &mut cal.path, "/path/to/calendar.ics", Some(360.0));
+            ui.text_input(
+                ID_CAL_PATH,
+                &mut cal.path,
+                "/path/to/calendar.ics",
+                Some(360.0),
+            );
             ui.pop();
             ui.push();
             ui.translate(408.0, 0.0);
@@ -1260,7 +1335,15 @@ fn draw_calendar(ui: &mut UiContext, state: &mut SettingsState, content_w: f32) 
             } else {
                 ("Endpoint", "https://caldav.example.com/dav/…/")
             };
-            labeled_input(ui, label, 68.0, ID_CAL_ENDPOINT, &mut cal.endpoint, hint, 400.0);
+            labeled_input(
+                ui,
+                label,
+                68.0,
+                ID_CAL_ENDPOINT,
+                &mut cal.endpoint,
+                hint,
+                400.0,
+            );
             // User + password on one row.
             ui.set_auto_advance(false);
             ui.push();
@@ -1272,7 +1355,11 @@ fn draw_calendar(ui: &mut UiContext, state: &mut SettingsState, content_w: f32) 
             ui.text_input(
                 ID_CAL_USER,
                 &mut cal.user,
-                if cal.kind == "icsUrl" { "(optional)" } else { "email" },
+                if cal.kind == "icsUrl" {
+                    "(optional)"
+                } else {
+                    "email"
+                },
                 Some(200.0),
             );
             ui.pop();
@@ -1282,7 +1369,12 @@ fn draw_calendar(ui: &mut UiContext, state: &mut SettingsState, content_w: f32) 
             ui.pop();
             ui.push();
             ui.translate(290.0, 0.0);
-            ui.password_input(ID_CAL_PASSWORD, &mut cal.password, "app password", Some(180.0));
+            ui.password_input(
+                ID_CAL_PASSWORD,
+                &mut cal.password,
+                "app password",
+                Some(180.0),
+            );
             ui.pop();
             ui.set_auto_advance(true);
             ui.advance_cursor(28.0);
@@ -1305,7 +1397,15 @@ fn draw_calendar(ui: &mut UiContext, state: &mut SettingsState, content_w: f32) 
     ui.text_line("h  Refresh", C_DIM);
     ui.pop();
     x += 72.0;
-    number_u32(ui, ID_CAL_REFRESH, &mut cal.refresh_minutes, 1, 240, x, 64.0);
+    number_u32(
+        ui,
+        ID_CAL_REFRESH,
+        &mut cal.refresh_minutes,
+        1,
+        240,
+        x,
+        64.0,
+    );
     x += 66.0;
     ui.push();
     ui.translate(x, 4.0);
@@ -1329,12 +1429,28 @@ fn draw_calendar(ui: &mut UiContext, state: &mut SettingsState, content_w: f32) 
         ui.translate(0.0, 4.0);
         ui.text_line("at", C_DIM);
         ui.pop();
-        number_u32(ui, ID_CAL_SUM_HOUR, &mut cal.summary_hour, 0, 23, 24.0, 56.0);
+        number_u32(
+            ui,
+            ID_CAL_SUM_HOUR,
+            &mut cal.summary_hour,
+            0,
+            23,
+            24.0,
+            56.0,
+        );
         ui.push();
         ui.translate(84.0, 4.0);
         ui.text_line(":", C_DIM);
         ui.pop();
-        number_u32(ui, ID_CAL_SUM_MIN, &mut cal.summary_minute, 0, 59, 96.0, 56.0);
+        number_u32(
+            ui,
+            ID_CAL_SUM_MIN,
+            &mut cal.summary_minute,
+            0,
+            59,
+            96.0,
+            56.0,
+        );
         ui.push();
         ui.translate(158.0, 4.0);
         ui.text_line("(local time — tomorrow's agenda)", C_DIM);
@@ -1431,13 +1547,14 @@ fn gap(ui: &mut UiContext, dy: f32) {
 fn labeled_input(
     ui: &mut UiContext,
     label: &str,
-    label_w: f32,
+    min_label_w: f32,
     id: FocusId,
     buf: &mut String,
     hint: &str,
     field_w: f32,
 ) {
     ui.set_auto_advance(false);
+    let label_w = (ui.text_line_size(label).0 + 8.0).max(min_label_w);
     ui.push();
     ui.translate(0.0, 4.0);
     ui.text_line(label, C_DIM);
@@ -1452,7 +1569,15 @@ fn labeled_input(
 
 /// A `number_input` bound to a `u32` field, placed at horizontal offset `x`
 /// within the current (auto-advance-disabled) row.
-fn number_u32(ui: &mut UiContext, id: FocusId, value: &mut u32, min: u32, max: u32, x: f32, w: f32) {
+fn number_u32(
+    ui: &mut UiContext,
+    id: FocusId,
+    value: &mut u32,
+    min: u32,
+    max: u32,
+    x: f32,
+    w: f32,
+) {
     let mut v = *value as f64;
     ui.push();
     ui.translate(x, 0.0);
@@ -1520,6 +1645,94 @@ fn apply_autostart_from_state(state: &SettingsState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wgpu_gameui::debug::LintConfig;
+    use wgpu_gameui::{DebugReport, HeadlessGpu, load_font_bytes, shared_font_system, write_png};
+
+    const TEST_W: f32 = 700.0;
+    const TEST_H: f32 = 700.0;
+
+    fn build_test_layers(config: &Config, width: f32, height: f32) -> (LayerStack, SettingsState) {
+        let font_system = shared_font_system();
+        let font = load_font_bytes(&font_system, include_bytes!("../fonts/Hack-Regular.ttf"))
+            .expect("embedded test font must load");
+        let theme = crate::ui::settings_theme(font);
+        let mut layers = LayerStack::with_font_system(font_system);
+        let mut ui_state = UiState::new();
+        let mut input = InputState::default();
+        let mut state = SettingsState::from_config(config, &HashMap::new());
+        let mut result = None;
+        let mut pending_sound = None;
+
+        ui_state.begin_frame(&mut input, &theme, 0.0, &ManualNav);
+        let dropdown_popup = ui_state.push_dropdown_layer(&mut layers);
+        let base_input = layers.input_for_base(&input);
+        let margin = 12.0;
+        let bar_h = 40.0;
+        ui_state.scroll.content_size = [(width - margin * 2.0).max(0.0), 2000.0];
+        {
+            let mut ui =
+                UiContext::interactive_layers(&mut layers, &base_input, &mut ui_state, &theme);
+            build_ui(
+                &mut ui,
+                &mut state,
+                &mut result,
+                None,
+                &mut pending_sound,
+                width,
+                height,
+                margin,
+                bar_h,
+            );
+        }
+        let _ = ui_state.draw_dropdown_layer(
+            &mut layers,
+            dropdown_popup,
+            &StyleResolver::new(&theme),
+            &input,
+        );
+        ui_state.end_frame();
+        (layers, state)
+    }
+
+    fn assert_settings_layout_clean(config: &Config, width: f32, height: f32) {
+        let (mut layers, _) = build_test_layers(config, width, height);
+        // Scroll content legitimately extends beyond the physical screen and is
+        // hidden by the ScrollView viewport. Keep all structural/clipping lints,
+        // but do not classify those off-screen content rows as frame defects.
+        let lints = LintConfig {
+            off_screen: false,
+            ..LintConfig::default()
+        };
+        let report = DebugReport::measured_layers(
+            &mut layers,
+            wgpu_gameui::layout::Rect::new(0.0, 0.0, width, height),
+        )
+        .with_lints(&lints);
+        report.assert_clean();
+        for name in [
+            "settings.action_bar",
+            "settings.scroll_content",
+            "settings.identity",
+            "settings.servers",
+            "settings.rules",
+            "settings.calendar",
+            "settings.appearance",
+            "settings.startup",
+            "settings.debug",
+        ] {
+            assert!(
+                report.node(name).is_some(),
+                "missing {name}:\n{}",
+                report.to_text()
+            );
+        }
+        assert_eq!(
+            layers.base().dropped_degenerate(),
+            0,
+            "{}",
+            report.to_text()
+        );
+    }
 
     fn make_test_config() -> Config {
         Config {
@@ -1564,6 +1777,57 @@ mod tests {
             debug_font_metrics: true,
             tray_icon_style: TrayIconStyle::Dark,
         }
+    }
+
+    #[test]
+    fn settings_default_frame_is_layout_clean() {
+        assert_settings_layout_clean(&make_test_config(), TEST_W, TEST_H);
+    }
+
+    #[test]
+    fn settings_empty_frame_is_layout_clean() {
+        assert_settings_layout_clean(&Config::default(), TEST_W, TEST_H);
+    }
+
+    /// Generates PNG plus text/JSON layout reports beneath
+    /// `bin/daemon/target/ui-screenshots/settings` for visual inspection.
+    #[test]
+    #[ignore = "writes a visual-inspection artifact and requires a wgpu adapter"]
+    fn settings_screenshot() {
+        let Some(mut gpu) = HeadlessGpu::new() else {
+            eprintln!("No headless wgpu adapter; skipping settings screenshot");
+            return;
+        };
+        let (mut layers, _) = build_test_layers(&make_test_config(), TEST_W, TEST_H);
+        let lints = LintConfig {
+            off_screen: false,
+            ..LintConfig::default()
+        };
+        let report = DebugReport::measured_layers(
+            &mut layers,
+            wgpu_gameui::layout::Rect::new(0.0, 0.0, TEST_W, TEST_H),
+        )
+        .with_lints(&lints);
+        report.assert_clean();
+        let output = std::path::Path::new("target/ui-screenshots/settings");
+        report.write_to_dir(output).expect("write settings report");
+        let pixels = gpu.capture_layers(
+            &layers,
+            (TEST_W as u32, TEST_H as u32),
+            wgpu::Color {
+                r: 0.12,
+                g: 0.12,
+                b: 0.14,
+                a: 1.0,
+            },
+        );
+        write_png(
+            output.join("frame.png"),
+            &pixels,
+            (TEST_W as u32, TEST_H as u32),
+        )
+        .expect("write settings screenshot");
+        println!("wrote {}", output.join("frame.png").display());
     }
 
     #[test]

@@ -1057,7 +1057,7 @@ dependencies = [
  "muda 0.16.1",
  "notify",
  "open",
- "pollster",
+ "pollster 0.4.0",
  "regex",
  "reqwest",
  "rfd",
@@ -4005,6 +4005,12 @@ dependencies = [
 
 [[package]]
 name = "pollster"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22686f4785f02a4fcc856d3b3bb19bf6c8160d103f7a99cc258bddd0251dc7f2"
+
+[[package]]
+name = "pollster"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
@@ -4501,7 +4507,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
- "pollster",
+ "pollster 0.4.0",
  "raw-window-handle",
  "urlencoding",
  "wasm-bindgen",
@@ -6238,9 +6244,7 @@ dependencies = [
 
 [[package]]
 name = "wgpu-gameui"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d391fca4e578a391f25109619102ec97ff8b23ff32b13d502c22e7a7123857f"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "fdsm",
@@ -6250,6 +6254,7 @@ dependencies = [
  "log",
  "nalgebra",
  "notosans",
+ "pollster 0.3.0",
  "ttf-parser 0.25.1",
  "unicode-segmentation",
  "wgpu",

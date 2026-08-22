@@ -18,8 +18,9 @@ pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 
 # Immediate-mode UI (custom wgpu renderer) — shared with other serialexp
-# projects. Published to crates.io; source at github.com/serialexp/wgpu-gameui.
-wgpu-gameui = "0.1"
+# projects. Use the sibling checkout while developing the fit-content button API;
+# switch back to the published version after the next gameui release.
+wgpu-gameui = { path = "../../../serialexp/wgpu-gameui" }
 
 # Async runtime & networking
 tokio = { version = "1", features = ["full"] }
