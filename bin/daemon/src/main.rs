@@ -44,7 +44,7 @@ use server::{ConnectionMap, ConnectionState};
 use store::SharedStore;
 use tray::TrayState;
 use ui::UiHost;
-use wgpu_gameui::DrawList;
+use wgpu_gameui::{DrawList, LayerStack};
 
 const NOTIFICATION_W: u32 = (CARD_W + card::PADDING * 2.0) as u32;
 const DEFAULT_PORT: u16 = 9876;
@@ -59,10 +59,10 @@ struct App {
     gpu: Option<GpuContext>,
     popup_surface: Option<WindowSurface>,
     // Shared gameui rendering host (one UiRenderer + glyph/image atlas for all
-    // windows) and the persistent per-window draw lists (cleared each frame so
+    // windows) and persistent per-window command buffers (cleared each frame so
     // their text-measure caches stay warm; also used for hit-test measurement).
     ui: Option<UiHost>,
-    popup_list: Option<DrawList>,
+    popup_layers: Option<LayerStack>,
     center_list: Option<DrawList>,
 
     // System tray
@@ -197,7 +197,7 @@ impl App {
             gpu: None,
             popup_surface: None,
             ui: None,
-            popup_list: None,
+            popup_layers: None,
             center_list: None,
             tray: None,
             queue: NotificationQueue::new(),
@@ -223,10 +223,7 @@ impl App {
 
     fn start_config_watcher(proxy: &EventLoopProxy<AppEvent>) -> Option<RecommendedWatcher> {
         let config_path = Config::path();
-        let watch_dir = match config_path.parent() {
-            Some(d) => d.to_path_buf(),
-            None => return None,
-        };
+        let watch_dir = config_path.parent()?.to_path_buf();
         let config_filename = config_path.file_name().map(|f| f.to_os_string());
 
         let proxy = proxy.clone();
@@ -427,8 +424,8 @@ impl App {
 
         // Only the topmost card is interactive.
         let hit = {
-            let list = match &mut self.popup_list {
-                Some(l) => l,
+            let list = match &mut self.popup_layers {
+                Some(layers) => layers.base_mut(),
                 None => return,
             };
             let first = &self.queue.visible()[0];
@@ -688,9 +685,9 @@ impl App {
             }
         };
 
-        // Delta time
-        let now = Instant::now();
-        let dt = (now - self.last_frame_time).as_secs_f32().min(0.1);
+        // Delta time is center-local: popup redraws must not consume the center's
+        // animation interval or make expansion speed depend on another window.
+        let dt = center.frame_dt();
 
         // Keep the shared atlas in sync with the store, then build the frame.
         center.ensure_icons(&self.store, ui);
@@ -701,7 +698,14 @@ impl App {
         center.build(list, &font, &self.store, dt);
 
         let scale = center.window.scale_factor() as f32;
-        ui::render_surface(ui, gpu, &center.surface, scale, wgpu::Color::TRANSPARENT, list);
+        ui::render_surface(
+            ui,
+            gpu,
+            &center.surface,
+            scale,
+            wgpu::Color::TRANSPARENT,
+            list,
+        );
 
         // Check if fully closed
         if center.is_fully_closed() {
@@ -842,7 +846,11 @@ impl App {
             WindowEvent::CursorMoved { position, .. } => {
                 // Card geometry is in logical pixels; convert so hit-testing is
                 // correct on HiDPI (macOS) as well as scale-1 displays.
-                let scale = self.window.as_ref().map(|w| w.scale_factor()).unwrap_or(1.0);
+                let scale = self
+                    .window
+                    .as_ref()
+                    .map(|w| w.scale_factor())
+                    .unwrap_or(1.0);
                 self.cursor_pos = ui::logical_cursor((position.x, position.y), scale);
                 if !self.queue.is_empty() {
                     self.needs_redraw = true;
@@ -1012,9 +1020,7 @@ impl App {
             _ => {
                 // Any input that changed state → repaint so hover/focus/caret
                 // reflect it (there's no continuous animation loop).
-                if consumed
-                    && let Some(settings) = &self.settings
-                {
+                if consumed && let Some(settings) = &self.settings {
                     settings.window.request_redraw();
                 }
             }
@@ -1157,12 +1163,12 @@ impl App {
         if self.gpu.is_none()
             || self.popup_surface.is_none()
             || self.ui.is_none()
-            || self.popup_list.is_none()
+            || self.popup_layers.is_none()
         {
             return;
         }
         // Cheap clone of the shared font handle so the draw loop doesn't borrow
-        // `self.ui` while `self.popup_list` is borrowed for measurement.
+        // `self.ui` while `self.popup_layers` is borrowed for measurement.
         let font = self.ui.as_ref().unwrap().font.clone();
 
         // Delta time for animations
@@ -1175,7 +1181,7 @@ impl App {
         // Hover-expand animation: compute hover, animate expand_t, sync expanded flag
         let topmost_hovered;
         if !self.queue.is_empty() {
-            let list = self.popup_list.as_mut().unwrap();
+            let list = self.popup_layers.as_mut().unwrap().base_mut();
             let (first_id, message, has_icon) = {
                 let first = &self.queue.visible()[0];
                 (first.id, first.message().to_string(), first.icon.is_some())
@@ -1305,61 +1311,26 @@ impl App {
             self.needs_redraw = true;
         }
 
-        // ---- Build the frame's draw list ----
-        let list = self.popup_list.as_mut().unwrap();
-        list.clear();
-
-        let count = self.queue.visible().len().min(card::MAX_VISIBLE);
+        // Build the same deterministic layered frame used by layout and screenshot tests.
+        let layers = self.popup_layers.as_mut().unwrap();
+        let target_h = card::build_popup_frame(
+            layers,
+            &font,
+            self.queue.visible(),
+            topmost_hovered,
+            eased_expand,
+            anim_t,
+            hovered_action,
+            dismiss_hovered,
+        );
 
         // Resize window to fit content.
-        {
-            let refs: Vec<&notification::Notification> = self
-                .queue
-                .visible()
-                .iter()
-                .take(card::MAX_VISIBLE)
-                .collect();
-            let target_h = card::total_height(list, &refs, eased_expand);
-            if let Some(window) = &self.window {
-                let current = window.inner_size();
-                let target_h_u32 = target_h.ceil() as u32;
-                if current.height != target_h_u32 || current.width != NOTIFICATION_W {
-                    let _ =
-                        window.request_inner_size(LogicalSize::new(NOTIFICATION_W, target_h_u32));
-                }
+        if let Some(window) = &self.window {
+            let current = window.inner_size();
+            let target_h_u32 = target_h.ceil() as u32;
+            if current.height != target_h_u32 || current.width != NOTIFICATION_W {
+                let _ = window.request_inner_size(LogicalSize::new(NOTIFICATION_W, target_h_u32));
             }
-        }
-
-        // Draw cards back-to-front so front cards cover back cards.
-        for ri in 0..count {
-            let i = count - 1 - ri;
-            let notif = &self.queue.visible()[i];
-            let hovered = i == 0 && topmost_hovered;
-
-            // During animation, cards slide from old position (index+1) to new (index)
-            let anim_index = i as f32 + (1.0 - anim_t);
-            let y = anim_index * card::STACK_PEEK;
-
-            // Only topmost card expands
-            let card_expand_t = if i == 0 { eased_expand } else { 0.0 };
-
-            let key = notif.icon.is_some().then(|| format!("popup-{}", notif.id));
-
-            card::draw_card(
-                list,
-                &font,
-                card::PADDING,
-                y,
-                card::CARD_W,
-                notif,
-                key.as_deref(),
-                i,
-                anim_t,
-                hovered,
-                card_expand_t,
-                if i == 0 { hovered_action } else { None },
-                i == 0 && dismiss_hovered,
-            );
         }
 
         // ---- Present (transparent clear so the toast floats over the desktop) ----
@@ -1371,8 +1342,8 @@ impl App {
         let gpu = self.gpu.as_ref().unwrap();
         let surface = self.popup_surface.as_ref().unwrap();
         let ui = self.ui.as_mut().unwrap();
-        let list = self.popup_list.as_ref().unwrap();
-        ui::render_surface(ui, gpu, surface, scale, wgpu::Color::TRANSPARENT, list);
+        let layers = self.popup_layers.as_ref().unwrap();
+        ui::render_surface_layers(ui, gpu, surface, scale, wgpu::Color::TRANSPARENT, layers);
     }
 }
 
@@ -1423,17 +1394,17 @@ impl ApplicationHandler<AppEvent> for App {
             pollster::block_on(GpuContext::new(window.clone())).expect("Failed to initialize GPU");
 
         // One shared gameui host serves all windows (all surfaces share the
-        // format picked once in GpuContext::new), plus a persistent draw list
-        // per window.
+        // format picked once in GpuContext::new), plus persistent command buffers
+        // per window. Popup cards need separate z-layers because they overlap.
         let ui = UiHost::new(&gpu);
-        let popup_list = ui.new_draw_list();
+        let popup_layers = LayerStack::with_font_system(ui.font_system.clone());
         let center_list = ui.new_draw_list();
 
         self.window = Some(window);
         self.gpu = Some(gpu);
         self.popup_surface = Some(popup_surface);
         self.ui = Some(ui);
-        self.popup_list = Some(popup_list);
+        self.popup_layers = Some(popup_layers);
         self.center_list = Some(center_list);
 
         info!("Renderer initialized, listening on port {}", self.port);

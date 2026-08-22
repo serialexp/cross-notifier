@@ -2,7 +2,7 @@
 // Draws a single notification card with status bar, icon, title, message, and source text.
 
 use wgpu_gameui::layout::Rect as GRect;
-use wgpu_gameui::{DrawList, FontHandle, TextBlock, WrapMode};
+use wgpu_gameui::{DrawList, FontHandle, LayerStack, TextBlock, WrapMode};
 
 use crate::icon;
 use crate::notification::Notification;
@@ -24,9 +24,11 @@ pub const LINE_H: f32 = FONT_SIZE * 1.25;
 
 const TEXT_COLOR: [f32; 4] = [0.95, 0.95, 0.95, 1.0];
 const MUTED_COLOR: [f32; 4] = [0.5, 0.5, 0.5, 1.0];
-const CARD_BG: [f32; 4] = [0.15, 0.15, 0.18, 0.95];
+// Popup cards overlap by design. Keep every card opaque so text and status bars
+// from cards behind it cannot bleed through the foreground card.
+const CARD_BG: [f32; 4] = [0.15, 0.15, 0.18, 1.0];
 const CARD_BG_HOVER: [f32; 4] = [0.22, 0.22, 0.26, 1.0];
-const CARD_BG_STACKED: [f32; 4] = [0.15, 0.15, 0.18, 0.85];
+const CARD_BG_STACKED: [f32; 4] = [0.15, 0.15, 0.18, 1.0];
 
 // Action-button + dismiss-button styling. Shared with the notification center
 // (`center.rs` re-exports these) so both renderers stay visually identical.
@@ -80,7 +82,14 @@ fn text_rgba(c: [f32; 4]) -> [u8; 4] {
 }
 
 /// A single-line, ellipsized text block in the UI font at the standard size.
-fn line_block(font: &FontHandle, text: &str, x: f32, y: f32, max_w: f32, color: [f32; 4]) -> TextBlock {
+fn line_block(
+    font: &FontHandle,
+    text: &str,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    color: [f32; 4],
+) -> TextBlock {
     let c = text_rgba(color);
     TextBlock::new(text, x, y)
         .with_size(FONT_SIZE)
@@ -90,7 +99,7 @@ fn line_block(font: &FontHandle, text: &str, x: f32, y: f32, max_w: f32, color: 
         .with_font(font.clone())
 }
 
-/// Measured width of `text` in the UI font (single line, unconstrained).
+/// Measured width of `text` in the default font (single line, unconstrained).
 pub fn measure_w(list: &mut DrawList, text: &str) -> f32 {
     list.measure_text(text, FONT_SIZE, None).0
 }
@@ -213,29 +222,83 @@ pub fn stack_scale(index: usize) -> f32 {
     1.0 - index as f32 * STACK_SHRINK
 }
 
-/// Compute the total window height needed for all visible notifications.
-/// Cards are stacked at y = index * STACK_PEEK, scaled down progressively.
-/// `topmost_expand_t` is the expand animation progress for the topmost card.
-pub fn total_height(
-    list: &mut DrawList,
-    notifications: &[&Notification],
+/// Position a stacked card so at least one additional peek remains visible below
+/// the foreground card. The top-edge offset alone is insufficient when cards have
+/// different heights: a short card could otherwise be completely covered.
+fn stack_y(front_height: f32, card_height: f32, stack_index: f32) -> f32 {
+    let peek_offset = stack_index * STACK_PEEK;
+    peek_offset.max(front_height + peek_offset - card_height)
+}
+
+/// Build a complete popup frame and return its required logical height.
+///
+/// This is shared by the live window and headless tests so validation and
+/// screenshots exercise exactly the geometry presented to users.
+#[allow(clippy::too_many_arguments)]
+pub fn build_popup_frame(
+    layers: &mut LayerStack,
+    font: &FontHandle,
+    notifications: &[Notification],
+    topmost_hovered: bool,
     topmost_expand_t: f32,
+    anim_t: f32,
+    hovered_action: Option<usize>,
+    dismiss_hovered: bool,
 ) -> f32 {
-    if notifications.is_empty() {
-        return 0.0;
-    }
-
+    layers.clear();
     let count = notifications.len().min(MAX_VISIBLE);
-    let mut max_bottom: f32 = 0.0;
-    for (i, notif) in notifications.iter().enumerate().take(count) {
-        let scale = stack_scale(i);
-        let et = if i == 0 { topmost_expand_t } else { 0.0 };
-        let h = card_height_for(list, notif, et) * scale;
-        let bottom = i as f32 * STACK_PEEK + h;
-        max_bottom = max_bottom.max(bottom);
+    let front_height = notifications.first().map_or(0.0, |notification| {
+        let scale = stack_scale(1) + (stack_scale(0) - stack_scale(1)) * anim_t;
+        card_height_for(layers.base_mut(), notification, topmost_expand_t) * scale
+    });
+    let mut height = front_height;
+
+    // A DrawList groups primitives by render pass (all geometry, then all text),
+    // so cards that overlap cannot share one list: text from a rear card would be
+    // painted after the foreground card's background. Give each card a complete
+    // layer so gameui composites background + icon + text before the next card.
+    for reverse_index in 0..count {
+        let index = count - 1 - reverse_index;
+        let notification = &notifications[index];
+        let animation_index = index as f32 + (1.0 - anim_t);
+        let expand_t = if index == 0 { topmost_expand_t } else { 0.0 };
+        let scale = stack_scale(index + 1) + (stack_scale(index) - stack_scale(index + 1)) * anim_t;
+        let card_h = card_height_for(layers.base_mut(), notification, expand_t) * scale;
+        let card_w = CARD_W * scale;
+        let card_x = PADDING + (CARD_W - card_w) * 0.5;
+        let y = stack_y(front_height, card_h, animation_index);
+        height = height.max(y + card_h);
+
+        layers.push_popup(GRect::new(card_x, y, card_w, card_h));
+        let list = layers.current_mut();
+        let icon_key = notification
+            .icon
+            .is_some()
+            .then(|| format!("popup-{}", notification.id));
+        list.push_debug_scope_rect(
+            format!("popup.card.{}", notification.id),
+            GRect::new(card_x, y, card_w, card_h),
+        );
+        draw_card(
+            list,
+            font,
+            PADDING,
+            y,
+            CARD_W,
+            notification,
+            icon_key.as_deref(),
+            index,
+            anim_t,
+            index == 0 && topmost_hovered,
+            expand_t,
+            if index == 0 { hovered_action } else { None },
+            index == 0 && dismiss_hovered,
+        );
+        list.pop_debug_scope();
+        layers.pop_layer();
     }
 
-    max_bottom
+    height
 }
 
 /// Draw a notification card and its text into `list`. Returns the scaled card height.
@@ -284,19 +347,12 @@ pub fn draw_card(
     };
     list.rounded_rect(GRect::new(x_offset, y, w, h), CARD_RADIUS, bg);
 
-    // Status color bar (left edge, rounded to match the card corner)
+    // Status color bar (left edge). Draw the visible strip directly instead of a
+    // wider rounded underlay masked by background geometry.
     list.rounded_rect(
-        GRect::new(x_offset, y, STATUS_BAR_W + CARD_RADIUS, h),
-        CARD_RADIUS,
+        GRect::new(x_offset, y, STATUS_BAR_W, h),
+        STATUS_BAR_W * 0.5,
         status_color(notification.status()),
-    );
-    // Re-cover the right part of the status underlay so only the thin bar shows.
-    list.quad(
-        x_offset + STATUS_BAR_W,
-        y,
-        CARD_RADIUS,
-        h,
-        bg,
     );
 
     // Icon (if present)
@@ -329,7 +385,7 @@ pub fn draw_card(
         let msg_h = msg_lines * LINE_H;
 
         let c = text_rgba(TEXT_COLOR);
-        list.push_clip(GRect::new(tx, ty, max_text_w, msg_h));
+        list.push_clip_viewport(GRect::new(tx, ty, max_text_w, msg_h));
         list.text(
             TextBlock::new(message, tx, ty)
                 .with_size(FONT_SIZE)
@@ -367,16 +423,14 @@ pub fn draw_card(
             };
             list.rounded_rect(GRect::new(rect.x, rect.y, rect.w, rect.h), BTN_RADIUS, bg);
             let label = &notification.payload.actions[i].label;
-            list.text(
-                line_block(
-                    font,
-                    label,
-                    rect.x + ACTION_BTN_PAD_X,
-                    rect.y + (ACTION_BTN_H - LINE_H) * 0.5,
-                    rect.w - ACTION_BTN_PAD_X,
-                    TEXT_COLOR,
-                ),
-            );
+            list.text(line_block(
+                font,
+                label,
+                rect.x + ACTION_BTN_PAD_X,
+                rect.y + (ACTION_BTN_H - LINE_H) * 0.5,
+                rect.w - ACTION_BTN_PAD_X,
+                TEXT_COLOR,
+            ));
         }
 
         if let Some(rect) = dismiss_button_rect(notification, x_offset, y, w) {
@@ -402,4 +456,187 @@ pub fn draw_card(
     }
 
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notification::{Action, NotificationPayload};
+    use wgpu_gameui::{DebugReport, HeadlessGpu, load_font_bytes, shared_font_system};
+
+    const FRAME_W: f32 = CARD_W + PADDING * 2.0;
+
+    fn notification(id: i64, message: &str, actions: &[&str]) -> Notification {
+        Notification::from_payload(
+            id,
+            "Test server".to_string(),
+            NotificationPayload {
+                source: "Tests".to_string(),
+                title: format!("Notification {id}"),
+                message: message.to_string(),
+                status: "info".to_string(),
+                actions: actions
+                    .iter()
+                    .map(|label| Action {
+                        label: (*label).to_string(),
+                        url: String::new(),
+                        method: String::new(),
+                        headers: Default::default(),
+                        body: String::new(),
+                        open: false,
+                    })
+                    .collect(),
+                duration: 0,
+                store_on_expire: true,
+                ..serde_json::from_str("{}").expect("empty payload must deserialize")
+            },
+        )
+    }
+
+    fn test_font() -> FontHandle {
+        load_font_bytes(
+            &shared_font_system(),
+            include_bytes!("../fonts/Hack-Regular.ttf"),
+        )
+        .expect("embedded test font must load")
+    }
+
+    fn validate(notifications: &[Notification], expand_t: f32) -> (LayerStack, f32) {
+        let mut layers = LayerStack::with_font_system(shared_font_system());
+        let height = build_popup_frame(
+            &mut layers,
+            &test_font(),
+            notifications,
+            false,
+            expand_t,
+            1.0,
+            None,
+            false,
+        );
+        let report =
+            DebugReport::measured_layers(&mut layers, GRect::new(0.0, 0.0, FRAME_W, height.ceil()));
+        report.assert_clean();
+        assert_eq!(layers.layers().len(), notifications.len().min(MAX_VISIBLE));
+        assert!(
+            layers
+                .layers()
+                .iter()
+                .all(|layer| layer.list.dropped_degenerate() == 0),
+            "{}",
+            report.to_text()
+        );
+        (layers, height)
+    }
+
+    #[test]
+    fn popup_minimal_frame_is_layout_clean() {
+        let notifications = [notification(1, "A short message", &[])];
+        let (_, height) = validate(&notifications, 0.0);
+        assert!(height > 0.0);
+    }
+
+    #[test]
+    fn popup_collapsed_and_expanded_long_message_are_layout_clean() {
+        let notifications = [notification(
+            1,
+            "A long notification message that wraps over several lines so both the collapsed viewport and the fully expanded frame are validated.",
+            &[],
+        )];
+        let (_, collapsed) = validate(&notifications, 0.0);
+        let (_, expanded) = validate(&notifications, 1.0);
+        assert!(expanded > collapsed);
+    }
+
+    #[test]
+    fn popup_actions_and_stack_are_layout_clean() {
+        let notifications = [
+            notification(1, "Top card", &["Open", "Dismiss"]),
+            notification(2, "Second card", &[]),
+            notification(3, "Third card", &[]),
+        ];
+        let (mut layers, height) = validate(&notifications, 0.0);
+        let report =
+            DebugReport::measured_layers(&mut layers, GRect::new(0.0, 0.0, FRAME_W, height.ceil()));
+        assert!(report.node("popup.card.1").is_some());
+        assert!(report.node("popup.card.2").is_some());
+        assert!(report.node("popup.card.3").is_some());
+    }
+
+    #[test]
+    fn each_overlapping_card_has_its_own_render_layer() {
+        let notifications = [
+            notification(1, "Front card", &[]),
+            notification(2, "Rear card", &[]),
+        ];
+        let (layers, _) = validate(&notifications, 0.0);
+        assert_eq!(layers.layers().len(), 2);
+        assert!(
+            layers
+                .layers()
+                .iter()
+                .all(|layer| !layer.list.texts.is_empty())
+        );
+        assert!(
+            layers
+                .layers()
+                .iter()
+                .all(|layer| !layer.list.chrome_instances.is_empty())
+        );
+    }
+
+    #[test]
+    fn shorter_stacked_cards_still_peek_below_a_tall_front_card() {
+        let front_height = 126.0;
+        let short_height = 76.0;
+        let y = stack_y(front_height, short_height, 1.0);
+        assert_eq!(y + short_height, front_height + STACK_PEEK);
+    }
+
+    #[test]
+    fn overlapping_popup_cards_have_opaque_backgrounds() {
+        assert_eq!(CARD_BG[3], 1.0);
+        assert_eq!(CARD_BG_HOVER[3], 1.0);
+        assert_eq!(CARD_BG_STACKED[3], 1.0);
+    }
+
+    /// Generates a PNG and matching text/JSON layout report for manual review:
+    /// `cargo test -p cross-notifier-daemon popup_screenshot -- --ignored --nocapture`
+    #[test]
+    #[ignore = "writes a visual-inspection artifact and requires a wgpu adapter"]
+    fn popup_screenshot() {
+        let Some(mut gpu) = HeadlessGpu::new() else {
+            eprintln!("No headless wgpu adapter; skipping popup screenshot");
+            return;
+        };
+        let font = test_font();
+        let notifications = [
+            notification(
+                1,
+                "This expanded notification demonstrates wrapped content and action controls.",
+                &["Open", "Dismiss"],
+            ),
+            notification(2, "A notification stacked behind the first card.", &[]),
+        ];
+        let mut layers = gpu.layer_stack();
+        let height = build_popup_frame(
+            &mut layers,
+            &font,
+            &notifications,
+            true,
+            1.0,
+            1.0,
+            Some(0),
+            false,
+        );
+        let size = (FRAME_W as u32, height.ceil() as u32);
+        let report =
+            DebugReport::measured_layers(&mut layers, GRect::new(0.0, 0.0, FRAME_W, height.ceil()));
+        report.assert_clean();
+        let output = std::path::Path::new("target/ui-screenshots/popup");
+        report.write_to_dir(output).expect("write popup report");
+        let pixels = gpu.capture_layers(&layers, size, wgpu::Color::TRANSPARENT);
+        wgpu_gameui::write_png(output.join("frame.png"), &pixels, size)
+            .expect("write popup screenshot");
+        println!("wrote {}", output.join("frame.png").display());
+    }
 }
