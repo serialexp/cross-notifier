@@ -291,16 +291,16 @@ impl App {
             .with_decorations(false)
             .with_transparent(true)
             .with_window_level(WindowLevel::AlwaysOnTop)
-            .with_resizable(false);
+            .with_resizable(false)
+            // Set this on the creation attributes so Linux compositors never map
+            // an empty popup before a later `set_visible(false)` is processed.
+            .with_visible(false);
 
-        let window = event_loop
-            .create_window(attrs)
-            .expect("Failed to create notification window");
-
-        // Start hidden, show when we have notifications
-        window.set_visible(false);
-
-        Arc::new(window)
+        Arc::new(
+            event_loop
+                .create_window(attrs)
+                .expect("Failed to create notification window"),
+        )
     }
 
     fn update_tray_icon(&self) {

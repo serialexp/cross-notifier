@@ -16,6 +16,8 @@ pub const SECTION_GAP: f32 = 4.0;
 pub const MAX_VISIBLE: usize = 4;
 pub const STACK_PEEK: f32 = 20.0;
 const STACK_SHRINK: f32 = 0.02; // each stacked card shrinks by 2%
+const OVERFLOW_INDICATOR_GAP: f32 = 6.0;
+const OVERFLOW_INDICATOR_BOTTOM_PAD: f32 = 4.0;
 
 /// UI text size and derived line box height. gameui derives a TextBlock's line
 /// height as `font_size * 1.25`, so `LINE_H` matches what `measure_text` reports.
@@ -230,6 +232,10 @@ fn stack_y(front_height: f32, card_height: f32, stack_index: f32) -> f32 {
     peek_offset.max(front_height + peek_offset - card_height)
 }
 
+fn overflow_indicator_label(total: usize) -> Option<String> {
+    (total > MAX_VISIBLE).then(|| format!("{total} notifications total"))
+}
+
 /// Build a complete popup frame and return its required logical height.
 ///
 /// This is shared by the live window and headless tests so validation and
@@ -296,6 +302,31 @@ pub fn build_popup_frame(
         );
         list.pop_debug_scope();
         layers.pop_layer();
+    }
+
+    if let Some(label) = overflow_indicator_label(notifications.len()) {
+        let label_w = measure_w(layers.base_mut(), &label);
+        let label_x = PADDING + (CARD_W - label_w) * 0.5;
+        let label_y = height + OVERFLOW_INDICATOR_GAP;
+        let indicator_h = LINE_H + OVERFLOW_INDICATOR_GAP + OVERFLOW_INDICATOR_BOTTOM_PAD;
+
+        layers.push_popup(GRect::new(PADDING, label_y, CARD_W, LINE_H));
+        let list = layers.current_mut();
+        list.push_debug_scope_rect(
+            "popup.overflow_indicator",
+            GRect::new(PADDING, label_y, CARD_W, LINE_H),
+        );
+        list.text(line_block(
+            font,
+            &label,
+            label_x,
+            label_y,
+            CARD_W,
+            MUTED_COLOR,
+        ));
+        list.pop_debug_scope();
+        layers.pop_layer();
+        height += indicator_h;
     }
 
     height
@@ -516,7 +547,9 @@ mod tests {
         let report =
             DebugReport::measured_layers(&mut layers, GRect::new(0.0, 0.0, FRAME_W, height.ceil()));
         report.assert_clean();
-        assert_eq!(layers.layers().len(), notifications.len().min(MAX_VISIBLE));
+        let expected_layers =
+            notifications.len().min(MAX_VISIBLE) + usize::from(notifications.len() > MAX_VISIBLE);
+        assert_eq!(layers.layers().len(), expected_layers);
         assert!(
             layers
                 .layers()
@@ -560,6 +593,36 @@ mod tests {
         assert!(report.node("popup.card.1").is_some());
         assert!(report.node("popup.card.2").is_some());
         assert!(report.node("popup.card.3").is_some());
+    }
+
+    #[test]
+    fn popup_overflow_indicator_reports_total_notification_count() {
+        let notifications = (1..=7)
+            .map(|id| notification(id, "Queued notification", &[]))
+            .collect::<Vec<_>>();
+        let (mut layers, height) = validate(&notifications, 0.0);
+        let report =
+            DebugReport::measured_layers(&mut layers, GRect::new(0.0, 0.0, FRAME_W, height.ceil()));
+        let indicator = report
+            .node("popup.overflow_indicator")
+            .expect("overflow indicator should be present");
+        assert!(indicator.bounds.y >= height - LINE_H - OVERFLOW_INDICATOR_BOTTOM_PAD);
+        assert_eq!(
+            overflow_indicator_label(notifications.len()).as_deref(),
+            Some("7 notifications total")
+        );
+    }
+
+    #[test]
+    fn popup_at_visible_limit_has_no_overflow_indicator() {
+        let notifications = (1..=MAX_VISIBLE as i64)
+            .map(|id| notification(id, "Visible notification", &[]))
+            .collect::<Vec<_>>();
+        let (mut layers, height) = validate(&notifications, 0.0);
+        let report =
+            DebugReport::measured_layers(&mut layers, GRect::new(0.0, 0.0, FRAME_W, height.ceil()));
+        assert!(report.node("popup.overflow_indicator").is_none());
+        assert_eq!(overflow_indicator_label(notifications.len()), None);
     }
 
     #[test]
