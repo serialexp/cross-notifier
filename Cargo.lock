@@ -6244,9 +6244,9 @@ dependencies = [
 
 [[package]]
 name = "wgpu-gameui"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8a4514ce9228440a9b0d90a344f3d863e6d85d69c735f4b3dfcb7c073c0d6b2"
+checksum = "9f5456c317410c48e5a181d661fd46933b4ede566810e01d4cded98628492c15"
 dependencies = [
  "bytemuck",
  "fdsm",
