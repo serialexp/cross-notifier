@@ -411,7 +411,8 @@ impl PostableAlert {
             hasher.update(v.as_bytes());
             hasher.update(b"\n");
         }
-        let short = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&hasher.finalize()[..8]);
+        let short =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&hasher.finalize()[..8]);
         format!("am-{short}")
     }
 }
@@ -531,10 +532,7 @@ mod tests {
         w.alerts[0]
             .annotations
             .insert("summary".to_string(), "per-alert summary".to_string());
-        assert_eq!(
-            w.to_notification().unwrap().title,
-            "per-alert summary"
-        );
+        assert_eq!(w.to_notification().unwrap().title, "per-alert summary");
 
         // Remove that too — alertname should kick in.
         w.alerts[0].annotations.remove("summary");
@@ -606,10 +604,7 @@ mod tests {
         for i in 0..4 {
             w.alerts.push(Alert {
                 status: "firing".to_string(),
-                labels: HashMap::from([(
-                    "instance".to_string(),
-                    format!("db-{i}"),
-                )]),
+                labels: HashMap::from([("instance".to_string(), format!("db-{i}"))]),
                 annotations: HashMap::new(),
                 starts_at: String::new(),
                 ends_at: String::new(),
@@ -656,7 +651,10 @@ mod tests {
         // with empty strings the actions in the resulting notification
         // will silently drop.
         assert_eq!(w.external_url, "https://alertmanager.example.com");
-        assert_eq!(w.alerts[0].generator_url, "https://prom.example.com/graph?...");
+        assert_eq!(
+            w.alerts[0].generator_url,
+            "https://prom.example.com/graph?..."
+        );
 
         let n = w.to_notification().expect("translate");
         assert_eq!(n.title, "Disk usage on db-1 above 90%");
@@ -760,7 +758,10 @@ mod v2_tests {
     #[test]
     fn ends_at_in_future_is_still_firing() {
         // Explicit guard against an off-by-sign in is_resolved.
-        assert_eq!(sample_firing().to_notification(now()).unwrap().status, "error");
+        assert_eq!(
+            sample_firing().to_notification(now()).unwrap().status,
+            "error"
+        );
     }
 
     #[test]
@@ -801,10 +802,8 @@ mod v2_tests {
             ..sample_firing()
         };
         // Insert the same labels in a different order.
-        a2.labels
-            .insert("instance".to_string(), "db-1".to_string());
-        a2.labels
-            .insert("severity".to_string(), "page".to_string());
+        a2.labels.insert("instance".to_string(), "db-1".to_string());
+        a2.labels.insert("severity".to_string(), "page".to_string());
         a2.labels
             .insert("alertname".to_string(), "DiskFull".to_string());
         assert_eq!(a1.derive_id(), a2.derive_id());
@@ -820,8 +819,7 @@ mod v2_tests {
     fn different_labels_get_different_ids() {
         let a1 = sample_firing();
         let mut a2 = sample_firing();
-        a2.labels
-            .insert("instance".to_string(), "db-2".to_string());
+        a2.labels.insert("instance".to_string(), "db-2".to_string());
         assert_ne!(a1.derive_id(), a2.derive_id());
     }
 
