@@ -37,7 +37,7 @@ use app::AppEvent;
 use card::CARD_W;
 use config::Config;
 use cross_notifier_calendar::{CalendarHandleSlot, CalendarService};
-use cross_notifier_core::CoreState;
+use cross_notifier_core::{ActionMessage as CoreActionMessage, CoreState};
 use gpu::{GpuContext, WindowSurface};
 use notification::{NotificationPayload, NotificationQueue};
 use server::{ConnectionMap, ConnectionState};
@@ -112,6 +112,17 @@ struct App {
 
     // Track whether we need to redraw
     needs_redraw: bool,
+}
+
+/// Outcome of routing an action click. `Coordinated` means a resolver
+/// (a connected remote server or the embedded local core) took ownership and
+/// will run the HTTP side-effect and publish a `Resolved`/`Expired` event; the
+/// card updates when that arrives. `Local` means the caller must execute the
+/// action itself (non-exclusive notifications, or an exclusive one whose
+/// originating server has since disconnected).
+enum ActionRoute {
+    Coordinated,
+    Local,
 }
 
 impl App {
@@ -490,14 +501,15 @@ impl App {
     /// from a connected server, resolve server-side over the WebSocket;
     /// otherwise execute the action locally (mirrors the Go `handleActionClick`).
     fn handle_popup_action(&mut self, queue_id: i64, idx: usize) {
-        let (exclusive, server_id, server_label) = {
+        let (exclusive, server_id, server_label, action) = {
             let n = match self.queue.get_mut(queue_id) {
                 Some(n) => n,
                 None => return,
             };
-            if idx >= n.payload.actions.len() {
-                return;
-            }
+            let action = match n.payload.actions.get(idx) {
+                Some(a) => a.clone(),
+                None => return,
+            };
             if let Some(s) = n.action_states.get_mut(idx) {
                 *s = notification::ActionState::Loading;
             }
@@ -505,29 +517,90 @@ impl App {
                 n.payload.exclusive,
                 n.server_id.clone(),
                 n.server_label.clone(),
+                action,
             )
         };
         self.needs_redraw = true;
 
-        if exclusive
-            && !server_id.is_empty()
-            && let Some(handle) = self
-                .client_handles
-                .iter()
-                .find(|h| h.matches_label(&server_label))
-            && handle.try_send_action(&server_id, idx)
-        {
-            // Server executes the action and broadcasts `Resolved`, which the
-            // NotificationResolved handler turns into a dismissal.
-            info!(
-                "Sent action {} for exclusive notification {} to {}",
-                idx, server_id, server_label
-            );
-            return;
+        match self.route_action(exclusive, &server_id, &server_label, &action, idx) {
+            // A resolver owns it; the card updates on `NotificationResolved`.
+            ActionRoute::Coordinated => {}
+            // Non-exclusive, or the originating server isn't connected: run locally.
+            ActionRoute::Local => self.run_popup_action_local(queue_id, idx),
+        }
+    }
+
+    /// Decide how an exclusive notification's action click is resolved and, for
+    /// the coordinated cases, kick that off. Shared by the popup
+    /// (`handle_popup_action`) and center (`execute_action`) surfaces so their
+    /// routing can't drift.
+    ///
+    /// - Exclusive + originating server connected → send the action over its
+    ///   WebSocket; the server runs the HTTP side-effect and broadcasts
+    ///   `Resolved`.
+    /// - Exclusive + local origin → hand to the embedded core, which runs the
+    ///   HTTP side-effect *and* resolves the pending `/notify` long-poll so a
+    ///   blocking caller gets the chosen action back.
+    ///
+    /// A browser-`open` action is opened here in both coordinated cases,
+    /// because that side-effect is always client-side — the resolver only
+    /// performs the HTTP action and the state resolution, never the open.
+    fn route_action(
+        &self,
+        exclusive: bool,
+        server_id: &str,
+        server_label: &str,
+        action: &notification::Action,
+        action_index: usize,
+    ) -> ActionRoute {
+        if !exclusive || server_id.is_empty() {
+            return ActionRoute::Local;
         }
 
-        // Non-exclusive, or the originating server isn't connected: run locally.
-        self.run_popup_action_local(queue_id, idx);
+        // Exclusive + originating server still connected: resolve server-side.
+        // Running it locally would leave the server's long-poll to time out.
+        if let Some(handle) = self
+            .client_handles
+            .iter()
+            .find(|h| h.matches_label(server_label))
+        {
+            if handle.try_send_action(server_id, action_index) {
+                if action.open {
+                    let _ = open::that(&action.url);
+                }
+                info!(
+                    "Sent action {} for exclusive notification {} to {}",
+                    action_index, server_id, server_label
+                );
+                return ActionRoute::Coordinated;
+            }
+            // The send raced a disconnect; fall back to local execution.
+            return ActionRoute::Local;
+        }
+
+        // Exclusive originating from the embedded local core: resolve in-process
+        // so a blocking `/notify` request returns the chosen action.
+        if server_label == server::LOCAL_SERVER_LABEL {
+            if action.open {
+                let _ = open::that(&action.url);
+            }
+            let core = self.core.clone();
+            let msg = CoreActionMessage {
+                notification_id: server_id.to_string(),
+                action_index,
+            };
+            self._runtime.spawn(async move {
+                core.handle_action(server::LOCAL_SERVER_LABEL, msg).await;
+            });
+            info!(
+                "Resolved exclusive notification {} locally via core",
+                server_id
+            );
+            return ActionRoute::Coordinated;
+        }
+
+        // Exclusive, but the originating server is gone: best-effort local run.
+        ActionRoute::Local
     }
 
     /// Execute a popup action locally (open URL or HTTP request), off the main
@@ -775,21 +848,11 @@ impl App {
             action.label, store_id
         );
 
-        // Exclusive + connected: resolve server-side. Running the action
-        // locally would leave the server's long-poll to time out instead.
-        if exclusive
-            && !server_id.is_empty()
-            && let Some(handle) = self
-                .client_handles
-                .iter()
-                .find(|h| h.matches_label(&server_label))
-            && handle.try_send_action(&server_id, action_idx)
+        // Exclusive notifications resolve through a coordinator (remote server
+        // or local core); the `Resolved` broadcast then removes the stored copy.
+        if let ActionRoute::Coordinated =
+            self.route_action(exclusive, &server_id, &server_label, &action, action_idx)
         {
-            info!(
-                "Sent center action {} for exclusive notification {} to {}",
-                action_idx, server_id, server_label
-            );
-            // The `Resolved` broadcast removes the stored copy.
             return;
         }
 
@@ -816,6 +879,14 @@ impl App {
         let store = self.store.clone();
         let proxy = self.event_proxy.clone();
 
+        // Clear any prior failure flag so a retry resets the button, then
+        // repaint the center to reflect it.
+        self.store
+            .write()
+            .unwrap()
+            .set_action_errored(store_id, action_idx, false);
+        let _ = self.event_proxy.send_event(AppEvent::CenterDirty);
+
         self._runtime.spawn(async move {
             match send_http_action(url, method, headers, body).await {
                 Ok(()) => {
@@ -824,6 +895,12 @@ impl App {
                 }
                 Err(e) => {
                     tracing::warn!("Action failed for notification {}: {}", store_id, e);
+                    // Flag the button red instead of failing silently.
+                    store
+                        .write()
+                        .unwrap()
+                        .set_action_errored(store_id, action_idx, true);
+                    let _ = proxy.send_event(AppEvent::CenterDirty);
                 }
             }
         });
@@ -1487,30 +1564,57 @@ impl ApplicationHandler<AppEvent> for App {
             }
             AppEvent::NotificationResolved(resolved) => {
                 info!(
-                    "Notification {} resolved by {}",
-                    resolved.notification_id, resolved.resolved_by
+                    "Notification {} resolved by {} (success={})",
+                    resolved.notification_id, resolved.resolved_by, resolved.success
                 );
                 if let Some(local_id) = self.queue.find_by_server_id(&resolved.notification_id) {
-                    let had_more = self.queue.visible().len() > 1;
-                    self.queue.dismiss(local_id);
-                    if had_more && !self.queue.is_empty() {
-                        self.dismiss_anim_start = Some(Instant::now());
+                    if resolved.success {
+                        let had_more = self.queue.visible().len() > 1;
+                        self.queue.dismiss(local_id);
+                        if had_more && !self.queue.is_empty() {
+                            self.dismiss_anim_start = Some(Instant::now());
+                        }
+                        self.update_tray_icon();
+                    } else if let Some(n) = self.queue.get_mut(local_id) {
+                        // The action ran but failed: mark its button so the user
+                        // can retry, and keep the card on screen. Match by label
+                        // since the resolution doesn't carry the action index;
+                        // duplicate labels resolve to the first match.
+                        if let Some(idx) = n
+                            .payload
+                            .actions
+                            .iter()
+                            .position(|a| a.label == resolved.action_label)
+                            && let Some(s) = n.action_states.get_mut(idx)
+                        {
+                            *s = notification::ActionState::Error;
+                        }
                     }
                     self.needs_redraw = true;
-                    self.update_tray_icon();
                 }
-                // Also clear any stored (center) copy so a center-resolved
-                // exclusive notification disappears there too.
-                if self
+                // On success, clear the stored (center) copy. On failure, flag
+                // the action so the center renders it red rather than silently
+                // keeping an unchanged card.
+                if resolved.success {
+                    if self
+                        .store
+                        .write()
+                        .unwrap()
+                        .remove_by_server_id(&resolved.notification_id)
+                    {
+                        self.update_tray_icon();
+                        if let Some(center) = &self.center {
+                            center.window.request_redraw();
+                        }
+                    }
+                } else if self
                     .store
                     .write()
                     .unwrap()
-                    .remove_by_server_id(&resolved.notification_id)
+                    .mark_action_error(&resolved.notification_id, &resolved.action_label)
+                    && let Some(center) = &self.center
                 {
-                    self.update_tray_icon();
-                    if let Some(center) = &self.center {
-                        center.window.request_redraw();
-                    }
+                    center.window.request_redraw();
                 }
             }
             AppEvent::PopupActionResult {
@@ -1553,8 +1657,13 @@ impl ApplicationHandler<AppEvent> for App {
                 self.toggle_center(event_loop);
             }
             AppEvent::CenterDirty => {
-                // Store changed via HTTP — center will pick up on next render
+                // Store changed (HTTP endpoint, or an action result): refresh the
+                // tray count and repaint the center if it's open, rather than
+                // waiting for an incidental redraw.
                 self.update_tray_icon();
+                if let Some(center) = &self.center {
+                    center.window.request_redraw();
+                }
             }
             AppEvent::OpenSettings => {
                 self.open_settings(event_loop);

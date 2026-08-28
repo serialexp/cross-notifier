@@ -1,6 +1,7 @@
 // Persistent notification store for the notification center.
 // Stores notifications as JSON, same format/location as the Go daemon.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -19,6 +20,12 @@ pub struct StoredNotification {
     pub payload: NotificationPayload,
     pub server_label: String,
     pub created_at: DateTime<Utc>,
+
+    /// Indices of actions whose last invocation failed. Transient UI state so
+    /// the center can render the failure; never persisted (a stale "errored"
+    /// button across restarts would be meaningless).
+    #[serde(skip)]
+    pub errored_actions: HashSet<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -90,9 +97,46 @@ impl NotificationStore {
             payload,
             server_label,
             created_at: Utc::now(),
+            errored_actions: HashSet::new(),
         });
         self.save();
         id
+    }
+
+    /// Set/clear the transient "this action failed" flag for a stored
+    /// notification by store ID. Used to reset on retry (`errored = false`) and
+    /// to flag a locally-run action that failed. Not persisted.
+    pub fn set_action_errored(&mut self, id: i64, action_idx: usize, errored: bool) {
+        if let Some(n) = self.notifications.iter_mut().find(|n| n.id == id) {
+            if errored {
+                n.errored_actions.insert(action_idx);
+            } else {
+                n.errored_actions.remove(&action_idx);
+            }
+        }
+    }
+
+    /// Flag an action as failed by server-assigned ID + label, for when a
+    /// coordinator reports the failure and only the label is known. Returns
+    /// true if it matched a notification and action. Not persisted.
+    pub fn mark_action_error(&mut self, server_id: &str, action_label: &str) -> bool {
+        if server_id.is_empty() {
+            return false;
+        }
+        if let Some(n) = self
+            .notifications
+            .iter_mut()
+            .find(|n| n.payload.id == server_id)
+            && let Some(idx) = n
+                .payload
+                .actions
+                .iter()
+                .position(|a| a.label == action_label)
+        {
+            n.errored_actions.insert(idx);
+            return true;
+        }
+        false
     }
 
     /// Remove a notification by ID. Returns true if found.

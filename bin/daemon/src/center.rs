@@ -12,8 +12,9 @@ use wgpu_gameui::{
     StyleResolver, TextBlock, Theme, WrapMode,
 };
 
-use crate::card::{self, FONT_SIZE, LINE_H};
+use crate::card::{self, BTN_RADIUS, FONT_SIZE, LINE_H, TEXT_COLOR, line_block, text_rgba};
 use crate::gpu::WindowSurface;
+use crate::notification::ActionState;
 use crate::store::{SharedStore, StoredNotification};
 use crate::ui::UiHost;
 
@@ -27,15 +28,14 @@ const SCROLL_BAR_W: f32 = 6.0;
 const SCROLL_BAR_MIN_H: f32 = 24.0;
 const SLIDE_DURATION_MS: f32 = 200.0;
 const CARD_RADIUS: f32 = 6.0;
-const BTN_RADIUS: f32 = 4.0;
 
-// Colors
+// Colors. `TEXT_COLOR` and the `BTN_RADIUS` corner radius are shared with the
+// popup via `card` so the two surfaces stay visually in lockstep.
 const PANEL_BG: [f32; 4] = [0.078, 0.078, 0.098, 0.92];
 const HEADER_TEXT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 const MUTED_TEXT: [f32; 4] = [0.5, 0.5, 0.5, 1.0];
 const CARD_BG: [f32; 4] = [0.15, 0.15, 0.17, 0.92];
 const CARD_BG_HOVER: [f32; 4] = [0.20, 0.20, 0.24, 0.92];
-const TEXT_COLOR: [f32; 4] = [0.95, 0.95, 0.95, 1.0];
 const CLEAR_BTN_BG: [f32; 4] = [0.25, 0.25, 0.28, 1.0];
 const CLEAR_BTN_HOVER: [f32; 4] = [0.5, 0.3, 0.3, 1.0];
 const CLOSE_BTN_HOVER: [f32; 4] = [0.35, 0.35, 0.38, 1.0];
@@ -76,35 +76,7 @@ fn header_button_rects(list: &mut DrawList, font: &FontHandle, x_offset: f32) ->
 }
 
 // Action-button geometry + styling is shared with the popup toast; see `card`.
-use card::{ACTION_BTN_BG, ACTION_BTN_GAP, ACTION_BTN_H, ACTION_BTN_HOVER, ACTION_BTN_PAD_X};
-
-/// Convert a linear [f32;4] color (0..1) to 8-bit RGBA for a `TextBlock`.
-fn text_rgba(c: [f32; 4]) -> [u8; 4] {
-    [
-        (c[0] * 255.0).round().clamp(0.0, 255.0) as u8,
-        (c[1] * 255.0).round().clamp(0.0, 255.0) as u8,
-        (c[2] * 255.0).round().clamp(0.0, 255.0) as u8,
-        (c[3] * 255.0).round().clamp(0.0, 255.0) as u8,
-    ]
-}
-
-/// Single-line ellipsized text block in the UI font.
-fn line_block(
-    font: &FontHandle,
-    text: &str,
-    x: f32,
-    y: f32,
-    max_w: f32,
-    color: [f32; 4],
-) -> TextBlock {
-    let c = text_rgba(color);
-    TextBlock::new(text, x, y)
-        .with_size(FONT_SIZE)
-        .with_max_width(max_w)
-        .with_rgba(c[0], c[1], c[2], c[3])
-        .with_ellipsis()
-        .with_font(font.clone())
-}
+use card::{ACTION_BTN_GAP, ACTION_BTN_H, ACTION_BTN_PAD_X};
 
 /// Stable atlas key for a stored notification's icon.
 fn icon_key(id: i64) -> String {
@@ -691,24 +663,24 @@ impl CenterFrameState {
             let mut ax = tx;
             for (i, action) in notif.payload.actions.iter().enumerate() {
                 let btn_w = card::measure_w(list, &action.label) + ACTION_BTN_PAD_X * 2.0;
-                let btn_bg = if self.hovered_action == Some((notif.id, i)) {
-                    ACTION_BTN_HOVER
-                } else {
-                    ACTION_BTN_BG
-                };
-                list.rounded_rect(
-                    GRect::new(ax, actions_y, btn_w, ACTION_BTN_H),
-                    BTN_RADIUS,
-                    btn_bg,
-                );
-                list.text(line_block(
+                let hovered = self.hovered_action == Some((notif.id, i));
+                // The center only tracks per-action failure; everything else is
+                // idle. The popup's full ActionState lifecycle maps the same way.
+                let state = notif
+                    .errored_actions
+                    .contains(&i)
+                    .then_some(ActionState::Error);
+                card::draw_action_button(
+                    list,
                     font,
+                    ax,
+                    actions_y,
+                    btn_w,
+                    ACTION_BTN_H,
                     &action.label,
-                    ax + ACTION_BTN_PAD_X,
-                    actions_y + (ACTION_BTN_H - LINE_H) * 0.5,
-                    btn_w - ACTION_BTN_PAD_X,
-                    TEXT_COLOR,
-                ));
+                    state,
+                    hovered,
+                );
                 ax += btn_w + ACTION_BTN_GAP;
             }
         }
@@ -829,6 +801,7 @@ mod tests {
             payload,
             server_label: "Test server".to_string(),
             created_at: Utc::now(),
+            errored_actions: Default::default(),
         }
     }
 

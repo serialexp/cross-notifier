@@ -28,6 +28,12 @@ use crate::notification::NotificationPayload;
 use crate::protocol::{ExpiredMessage, ResolvedMessage, ServerCalendarInfo};
 use crate::store::SharedStore;
 
+/// `server_label` stamped on notifications that originate from the embedded
+/// local core (as opposed to a remote WebSocket server). Used both when
+/// bridging core's outbound messages into the event loop and when routing a
+/// locally-clicked action back into core to resolve its `/notify` long-poll.
+pub const LOCAL_SERVER_LABEL: &str = "local";
+
 /// Live connection state for a single server, exposed to the UI.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ConnectionState {
@@ -116,13 +122,13 @@ pub async fn run_server(
 /// daemon then reacts exactly as it would for a WebSocket-delivered
 /// notification from a remote server.
 async fn spawn_local_bridge(core: CoreState, event_proxy: EventLoopProxy<AppEvent>) {
-    let (sub, mut rx) = Subscriber::new("local");
+    let (sub, mut rx) = Subscriber::new(LOCAL_SERVER_LABEL);
     core.add_subscriber(sub).await;
     tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             let ev = match msg {
                 OutboundMessage::Notification(n) => AppEvent::IncomingNotification {
-                    server_label: "local".to_string(),
+                    server_label: LOCAL_SERVER_LABEL.to_string(),
                     payload: core_notification_to_payload(n),
                 },
                 OutboundMessage::Resolved(r) => AppEvent::NotificationResolved(ResolvedMessage {

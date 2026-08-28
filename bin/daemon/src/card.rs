@@ -5,7 +5,7 @@ use wgpu_gameui::layout::Rect as GRect;
 use wgpu_gameui::{DrawList, FontHandle, LayerStack, TextBlock, WrapMode};
 
 use crate::icon;
-use crate::notification::Notification;
+use crate::notification::{ActionState, Notification};
 
 pub const CARD_W: f32 = 300.0;
 pub const PADDING: f32 = 10.0;
@@ -24,7 +24,7 @@ const OVERFLOW_INDICATOR_BOTTOM_PAD: f32 = 4.0;
 pub const FONT_SIZE: f32 = 14.0;
 pub const LINE_H: f32 = FONT_SIZE * 1.25;
 
-const TEXT_COLOR: [f32; 4] = [0.95, 0.95, 0.95, 1.0];
+pub const TEXT_COLOR: [f32; 4] = [0.95, 0.95, 0.95, 1.0];
 const MUTED_COLOR: [f32; 4] = [0.5, 0.5, 0.5, 1.0];
 // Popup cards overlap by design. Keep every card opaque so text and status bars
 // from cards behind it cannot bleed through the foreground card.
@@ -40,12 +40,17 @@ pub const ACTION_BTN_PAD_X: f32 = 10.0;
 pub const ACTION_BTN_BG: [f32; 4] = [0.25, 0.25, 0.28, 1.0];
 pub const ACTION_BTN_HOVER: [f32; 4] = [0.35, 0.35, 0.38, 1.0];
 const ACTION_BTN_LOADING: [f32; 4] = [0.18, 0.18, 0.20, 1.0];
+/// Failed action: muted red so the failure is visibly distinct. The button
+/// stays clickable, so this doubles as a retry affordance and brightens on
+/// hover like the idle state.
+pub const ACTION_BTN_ERROR: [f32; 4] = [0.45, 0.18, 0.18, 1.0];
+pub const ACTION_BTN_ERROR_HOVER: [f32; 4] = [0.55, 0.24, 0.24, 1.0];
 /// Size (square) of the X dismiss button shown on cards that have actions.
 const DISMISS_BTN_SIZE: f32 = 18.0;
 const DISMISS_BTN_HOVER: [f32; 4] = [0.5, 0.3, 0.3, 1.0];
 /// Corner radius for card backgrounds and action buttons.
 const CARD_RADIUS: f32 = 6.0;
-const BTN_RADIUS: f32 = 4.0;
+pub const BTN_RADIUS: f32 = 4.0;
 
 /// Axis-aligned rectangle in logical pixels, used for hit-testing popup
 /// buttons. Kept here so draw and hit-test share one geometry source.
@@ -74,7 +79,7 @@ pub fn status_color(status: &str) -> [f32; 4] {
 }
 
 /// Convert a linear [f32;4] color (0..1) to the 8-bit RGBA a `TextBlock` wants.
-fn text_rgba(c: [f32; 4]) -> [u8; 4] {
+pub fn text_rgba(c: [f32; 4]) -> [u8; 4] {
     [
         (c[0] * 255.0).round().clamp(0.0, 255.0) as u8,
         (c[1] * 255.0).round().clamp(0.0, 255.0) as u8,
@@ -84,7 +89,7 @@ fn text_rgba(c: [f32; 4]) -> [u8; 4] {
 }
 
 /// A single-line, ellipsized text block in the UI font at the standard size.
-fn line_block(
+pub fn line_block(
     font: &FontHandle,
     text: &str,
     x: f32,
@@ -104,6 +109,41 @@ fn line_block(
 /// Measured width of `text` in the default font (single line, unconstrained).
 pub fn measure_w(list: &mut DrawList, text: &str) -> f32 {
     list.measure_text(text, FONT_SIZE, None).0
+}
+
+/// Draw a single action button — background (resolved from `state` + `hovered`)
+/// plus its ellipsized label. Shared by the popup toast and the notification
+/// center so the two surfaces can't drift in appearance or in the state→colour
+/// mapping. `state` is the action's tracked [`ActionState`]; `None` means no
+/// state is tracked (rendered as idle).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_action_button(
+    list: &mut DrawList,
+    font: &FontHandle,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: &str,
+    state: Option<ActionState>,
+    hovered: bool,
+) {
+    let bg = match state {
+        Some(ActionState::Loading) => ACTION_BTN_LOADING,
+        Some(ActionState::Error) if hovered => ACTION_BTN_ERROR_HOVER,
+        Some(ActionState::Error) => ACTION_BTN_ERROR,
+        _ if hovered => ACTION_BTN_HOVER,
+        _ => ACTION_BTN_BG,
+    };
+    list.rounded_rect(GRect::new(x, y, w, h), BTN_RADIUS, bg);
+    list.text(line_block(
+        font,
+        label,
+        x + ACTION_BTN_PAD_X,
+        y + (h - LINE_H) * 0.5,
+        w - ACTION_BTN_PAD_X,
+        TEXT_COLOR,
+    ));
 }
 
 /// Number of wrapped lines `text` occupies at `max_w`. Empty/whitespace = 0.
@@ -441,27 +481,13 @@ pub fn draw_card(
     // Action buttons + X dismiss — topmost card only (stacked cards reserve the
     // row height via card_height_for but stay behind the topmost card).
     if is_topmost && !notification.payload.actions.is_empty() {
-        use crate::notification::ActionState;
-
         for (i, rect) in action_button_rects(list, notification, x_offset, y, h) {
             let state = notification.action_states.get(i).copied();
-            let bg = if state == Some(ActionState::Loading) {
-                ACTION_BTN_LOADING
-            } else if hovered_action == Some(i) {
-                ACTION_BTN_HOVER
-            } else {
-                ACTION_BTN_BG
-            };
-            list.rounded_rect(GRect::new(rect.x, rect.y, rect.w, rect.h), BTN_RADIUS, bg);
+            let hovered = hovered_action == Some(i);
             let label = &notification.payload.actions[i].label;
-            list.text(line_block(
-                font,
-                label,
-                rect.x + ACTION_BTN_PAD_X,
-                rect.y + (ACTION_BTN_H - LINE_H) * 0.5,
-                rect.w - ACTION_BTN_PAD_X,
-                TEXT_COLOR,
-            ));
+            draw_action_button(
+                list, font, rect.x, rect.y, rect.w, rect.h, label, state, hovered,
+            );
         }
 
         if let Some(rect) = dismiss_button_rect(notification, x_offset, y, w) {
