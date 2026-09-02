@@ -18,6 +18,8 @@ pub const STACK_PEEK: f32 = 20.0;
 const STACK_SHRINK: f32 = 0.02; // each stacked card shrinks by 2%
 const OVERFLOW_INDICATOR_GAP: f32 = 6.0;
 const OVERFLOW_INDICATOR_BOTTOM_PAD: f32 = 4.0;
+const ONGOING_INDICATOR_GAP: f32 = 6.0;
+const ONGOING_INDICATOR_PAD: f32 = 6.0;
 
 /// UI text size and derived line box height. gameui derives a TextBlock's line
 /// height as `font_size * 1.25`, so `LINE_H` matches what `measure_text` reports.
@@ -276,6 +278,24 @@ fn overflow_indicator_label(total: usize) -> Option<String> {
     (total > MAX_VISIBLE).then(|| format!("{total} notifications total"))
 }
 
+fn ongoing_indicator_label(count: usize) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "{count} ongoing notification{}",
+            if count == 1 { "" } else { "s" }
+        )
+    })
+}
+
+/// Vertical origin for popup cards after the optional ongoing-center indicator.
+pub fn popup_cards_y(ongoing_count: usize) -> f32 {
+    if ongoing_count > 0 {
+        LINE_H + ONGOING_INDICATOR_PAD * 2.0 + ONGOING_INDICATOR_GAP
+    } else {
+        0.0
+    }
+}
+
 /// Build a complete popup frame and return its required logical height.
 ///
 /// This is shared by the live window and headless tests so validation and
@@ -285,6 +305,7 @@ pub fn build_popup_frame(
     layers: &mut LayerStack,
     font: &FontHandle,
     notifications: &[Notification],
+    ongoing_count: usize,
     topmost_hovered: bool,
     topmost_expand_t: f32,
     anim_t: f32,
@@ -292,12 +313,40 @@ pub fn build_popup_frame(
     dismiss_hovered: bool,
 ) -> f32 {
     layers.clear();
+    let cards_y = popup_cards_y(ongoing_count);
+    if let Some(label) = ongoing_indicator_label(ongoing_count) {
+        let label_w = measure_w(layers.base_mut(), &label);
+        let label_x = PADDING + (CARD_W - label_w) * 0.5;
+        let label_y = ONGOING_INDICATOR_PAD;
+        layers.push_popup(GRect::new(
+            PADDING,
+            0.0,
+            CARD_W,
+            cards_y - ONGOING_INDICATOR_GAP,
+        ));
+        let list = layers.current_mut();
+        list.push_debug_scope_rect(
+            "popup.ongoing_indicator",
+            GRect::new(PADDING, 0.0, CARD_W, cards_y - ONGOING_INDICATOR_GAP),
+        );
+        list.text(line_block(
+            font,
+            &label,
+            label_x,
+            label_y,
+            CARD_W,
+            MUTED_COLOR,
+        ));
+        list.pop_debug_scope();
+        layers.pop_layer();
+    }
+
     let count = notifications.len().min(MAX_VISIBLE);
     let front_height = notifications.first().map_or(0.0, |notification| {
         let scale = stack_scale(1) + (stack_scale(0) - stack_scale(1)) * anim_t;
         card_height_for(layers.base_mut(), notification, topmost_expand_t) * scale
     });
-    let mut height = front_height;
+    let mut height = cards_y + front_height;
 
     // A DrawList groups primitives by render pass (all geometry, then all text),
     // so cards that overlap cannot share one list: text from a rear card would be
@@ -312,7 +361,7 @@ pub fn build_popup_frame(
         let card_h = card_height_for(layers.base_mut(), notification, expand_t) * scale;
         let card_w = CARD_W * scale;
         let card_x = PADDING + (CARD_W - card_w) * 0.5;
-        let y = stack_y(front_height, card_h, animation_index);
+        let y = cards_y + stack_y(front_height, card_h, animation_index);
         height = height.max(y + card_h);
 
         layers.push_popup(GRect::new(card_x, y, card_w, card_h));
@@ -526,6 +575,7 @@ mod tests {
     fn notification(id: i64, message: &str, actions: &[&str]) -> Notification {
         Notification::from_payload(
             id,
+            "test://server".to_string(),
             "Test server".to_string(),
             NotificationPayload {
                 source: "Tests".to_string(),
@@ -545,6 +595,7 @@ mod tests {
                     .collect(),
                 duration: 0,
                 store_on_expire: true,
+                lifecycle: None,
                 ..serde_json::from_str("{}").expect("empty payload must deserialize")
             },
         )
@@ -564,6 +615,7 @@ mod tests {
             &mut layers,
             &test_font(),
             notifications,
+            0,
             false,
             expand_t,
             1.0,
@@ -640,6 +692,56 @@ mod tests {
     }
 
     #[test]
+    fn popup_ongoing_indicator_renders_without_cards() {
+        let mut layers = LayerStack::with_font_system(shared_font_system());
+        let height = build_popup_frame(
+            &mut layers,
+            &test_font(),
+            &[],
+            1,
+            false,
+            0.0,
+            1.0,
+            None,
+            false,
+        );
+        let report =
+            DebugReport::measured_layers(&mut layers, GRect::new(0.0, 0.0, FRAME_W, height.ceil()));
+        report.assert_clean();
+        assert!(report.node("popup.ongoing_indicator").is_some());
+        assert_eq!(
+            ongoing_indicator_label(1).as_deref(),
+            Some("1 ongoing notification")
+        );
+        assert!(height > LINE_H);
+    }
+
+    #[test]
+    fn popup_ongoing_indicator_moves_cards_below_it() {
+        let notifications = [notification(1, "Visible notification", &[])];
+        let mut layers = LayerStack::with_font_system(shared_font_system());
+        let height = build_popup_frame(
+            &mut layers,
+            &test_font(),
+            &notifications,
+            2,
+            false,
+            0.0,
+            1.0,
+            None,
+            false,
+        );
+        let report =
+            DebugReport::measured_layers(&mut layers, GRect::new(0.0, 0.0, FRAME_W, height.ceil()));
+        report.assert_clean();
+        assert!(report.node("popup.card.1").unwrap().bounds.y >= popup_cards_y(2));
+        assert_eq!(
+            ongoing_indicator_label(2).as_deref(),
+            Some("2 ongoing notifications")
+        );
+    }
+
+    #[test]
     fn popup_at_visible_limit_has_no_overflow_indicator() {
         let notifications = (1..=MAX_VISIBLE as i64)
             .map(|id| notification(id, "Visible notification", &[]))
@@ -711,6 +813,7 @@ mod tests {
             &mut layers,
             &font,
             &notifications,
+            2,
             true,
             1.0,
             1.0,

@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use chrono::Utc;
 use notify::{RecommendedWatcher, Watcher};
 use tracing::info;
 use winit::application::ApplicationHandler;
@@ -314,6 +315,13 @@ impl App {
         )
     }
 
+    fn show_popup_surface(&self) {
+        if let Some(window) = &self.window {
+            window.set_visible(true);
+            window.request_redraw();
+        }
+    }
+
     fn update_tray_icon(&self) {
         if let Some(tray) = &self.tray {
             // The dot signals "there's something in the center worth
@@ -327,11 +335,64 @@ impl App {
         }
     }
 
-    fn handle_notification(&mut self, server_label: String, payload: NotificationPayload) {
+    fn handle_notification(
+        &mut self,
+        server_key: String,
+        server_label: String,
+        payload: NotificationPayload,
+    ) {
         info!(
             "Notification from {}: {} - {}",
             server_label, payload.title, payload.message
         );
+
+        use cross_notifier_core::NotificationLifecycle;
+        if payload.lifecycle == Some(NotificationLifecycle::Resolved) && !payload.id.is_empty() {
+            self.resolve_ongoing_notification(&server_key, &payload.id);
+            return;
+        }
+
+        let is_ongoing =
+            payload.lifecycle == Some(NotificationLifecycle::Ongoing) && !payload.id.is_empty();
+        let renotify_minutes = self.config.ongoing_renotify_minutes.max(1);
+        let renotify_after = chrono::Duration::minutes(renotify_minutes as i64);
+        let mut renotify_due = false;
+        if is_ongoing
+            && self
+                .store
+                .read()
+                .unwrap()
+                .has_ongoing(&server_key, &payload.id)
+        {
+            let queue_updated = self
+                .queue
+                .update_by_key(
+                    &server_key,
+                    &payload.id,
+                    server_label.clone(),
+                    payload.clone(),
+                )
+                .is_some();
+            let upsert = self.store.write().unwrap().upsert_ongoing(
+                payload.clone(),
+                server_key.clone(),
+                server_label.clone(),
+                Utc::now(),
+                renotify_after,
+                false,
+            );
+            self.update_tray_icon();
+            self.show_popup_surface();
+            self.needs_redraw = true;
+            if !upsert.should_notify || queue_updated {
+                return;
+            }
+            renotify_due = true;
+            info!(
+                "Re-notifying ongoing alert {} after {} minutes",
+                payload.id, renotify_minutes
+            );
+        }
 
         // Rule matching
         let (sound_name, action) =
@@ -346,6 +407,12 @@ impl App {
                 "Rule dismissed notification: {} - {}",
                 payload.title, payload.message
             );
+            if renotify_due {
+                self.store
+                    .write()
+                    .unwrap()
+                    .remove_by_key(&server_key, &payload.id);
+            }
             return;
         }
 
@@ -355,8 +422,25 @@ impl App {
                 "Rule silenced notification: {} - {}",
                 payload.title, payload.message
             );
-            self.store.write().unwrap().add(payload, server_label);
+            if is_ongoing {
+                self.store.write().unwrap().upsert_ongoing(
+                    payload,
+                    server_key,
+                    server_label,
+                    Utc::now(),
+                    renotify_after,
+                    false,
+                );
+            } else {
+                self.store
+                    .write()
+                    .unwrap()
+                    .add_from_origin(payload, server_key, server_label);
+            }
             self.update_tray_icon();
+            if is_ongoing {
+                self.show_popup_surface();
+            }
             self.needs_redraw = true;
             return;
         }
@@ -367,9 +451,26 @@ impl App {
         }
 
         // If center is open, send directly to store (no popup)
-        if self.center.is_some() {
-            self.store.write().unwrap().add(payload, server_label);
+        if self.center.is_some() && !renotify_due {
+            if is_ongoing {
+                self.store.write().unwrap().upsert_ongoing(
+                    payload,
+                    server_key,
+                    server_label,
+                    Utc::now(),
+                    renotify_after,
+                    false,
+                );
+            } else {
+                self.store
+                    .write()
+                    .unwrap()
+                    .add_from_origin(payload, server_key, server_label);
+            }
             self.update_tray_icon();
+            if is_ongoing {
+                self.show_popup_surface();
+            }
             self.needs_redraw = true;
             return;
         }
@@ -385,7 +486,17 @@ impl App {
         // Try synchronous icon loading (base64 or file path)
         let icon_image = icon::resolve_sync(&payload);
 
-        let id = self.queue.add(server_label, payload);
+        if is_ongoing {
+            self.store.write().unwrap().upsert_ongoing(
+                payload.clone(),
+                server_key.clone(),
+                server_label.clone(),
+                Utc::now(),
+                renotify_after,
+                true,
+            );
+        }
+        let id = self.queue.add(server_key, server_label, payload);
 
         // Set the sync-loaded icon on the notification
         if let Some(img) = icon_image {
@@ -413,12 +524,30 @@ impl App {
         self.needs_redraw = true;
         self.update_tray_icon();
 
-        // Show window if hidden
+        // Show for either popup cards or the ongoing-center indicator.
         if let Some(window) = &self.window
-            && !self.queue.is_empty()
+            && (!self.queue.is_empty() || self.store.read().unwrap().ongoing_count() > 0)
         {
             window.set_visible(true);
         }
+    }
+
+    fn resolve_ongoing_notification(&mut self, server_key: &str, server_id: &str) {
+        let had_more = self.queue.len() > 1;
+        if let Some(notification) = self.queue.remove_by_key(server_key, server_id) {
+            if let Some(ui) = self.ui.as_mut() {
+                ui.unregister_image(&format!("popup-{}", notification.id));
+            }
+            if had_more && !self.queue.is_empty() {
+                self.dismiss_anim_start = Some(Instant::now());
+            }
+        }
+        self.store
+            .write()
+            .unwrap()
+            .remove_by_key(server_key, server_id);
+        self.update_tray_icon();
+        self.needs_redraw = true;
     }
 
     fn handle_click(&mut self) {
@@ -442,7 +571,8 @@ impl App {
             let first = &self.queue.visible()[0];
             let id = first.id;
             let x = card::PADDING;
-            let y = 0.0_f32;
+            let ongoing_count = self.store.read().unwrap().ongoing_count();
+            let y = card::popup_cards_y(ongoing_count);
             let w = card::CARD_W;
             let h = card::card_height_for(list, first, self.expand_t);
 
@@ -501,7 +631,7 @@ impl App {
     /// from a connected server, resolve server-side over the WebSocket;
     /// otherwise execute the action locally (mirrors the Go `handleActionClick`).
     fn handle_popup_action(&mut self, queue_id: i64, idx: usize) {
-        let (exclusive, server_id, server_label, action) = {
+        let (exclusive, server_id, server_key, action) = {
             let n = match self.queue.get_mut(queue_id) {
                 Some(n) => n,
                 None => return,
@@ -516,40 +646,25 @@ impl App {
             (
                 n.payload.exclusive,
                 n.server_id.clone(),
-                n.server_label.clone(),
+                n.server_key.clone(),
                 action,
             )
         };
         self.needs_redraw = true;
 
-        match self.route_action(exclusive, &server_id, &server_label, &action, idx) {
-            // A resolver owns it; the card updates on `NotificationResolved`.
+        match self.route_action(exclusive, &server_id, &server_key, &action, idx) {
             ActionRoute::Coordinated => {}
-            // Non-exclusive, or the originating server isn't connected: run locally.
             ActionRoute::Local => self.run_popup_action_local(queue_id, idx),
         }
     }
 
     /// Decide how an exclusive notification's action click is resolved and, for
-    /// the coordinated cases, kick that off. Shared by the popup
-    /// (`handle_popup_action`) and center (`execute_action`) surfaces so their
-    /// routing can't drift.
-    ///
-    /// - Exclusive + originating server connected → send the action over its
-    ///   WebSocket; the server runs the HTTP side-effect and broadcasts
-    ///   `Resolved`.
-    /// - Exclusive + local origin → hand to the embedded core, which runs the
-    ///   HTTP side-effect *and* resolves the pending `/notify` long-poll so a
-    ///   blocking caller gets the chosen action back.
-    ///
-    /// A browser-`open` action is opened here in both coordinated cases,
-    /// because that side-effect is always client-side — the resolver only
-    /// performs the HTTP action and the state resolution, never the open.
+    /// coordinated cases, kick that off. Shared by popup and center surfaces.
     fn route_action(
         &self,
         exclusive: bool,
         server_id: &str,
-        server_label: &str,
+        server_key: &str,
         action: &notification::Action,
         action_index: usize,
     ) -> ActionRoute {
@@ -557,12 +672,10 @@ impl App {
             return ActionRoute::Local;
         }
 
-        // Exclusive + originating server still connected: resolve server-side.
-        // Running it locally would leave the server's long-poll to time out.
         if let Some(handle) = self
             .client_handles
             .iter()
-            .find(|h| h.matches_label(server_label))
+            .find(|h| h.matches_server(server_key))
         {
             if handle.try_send_action(server_id, action_index) {
                 if action.open {
@@ -570,7 +683,7 @@ impl App {
                 }
                 info!(
                     "Sent action {} for exclusive notification {} to {}",
-                    action_index, server_id, server_label
+                    action_index, server_id, server_key
                 );
                 return ActionRoute::Coordinated;
             }
@@ -580,7 +693,7 @@ impl App {
 
         // Exclusive originating from the embedded local core: resolve in-process
         // so a blocking `/notify` request returns the chosen action.
-        if server_label == server::LOCAL_SERVER_LABEL {
+        if server_key == "embedded:local" {
             if action.open {
                 let _ = open::that(&action.url);
             }
@@ -825,7 +938,7 @@ impl App {
     /// server's long-poll completes and every client clears); everything else
     /// runs locally. Mirrors the popup path in `handle_popup_action`.
     fn execute_action(&mut self, store_id: i64, action_idx: usize) {
-        let (action, exclusive, server_id, server_label) = {
+        let (action, exclusive, server_id, server_key) = {
             let store = self.store.read().unwrap();
             let notif = match store.get(store_id) {
                 Some(n) => n,
@@ -839,7 +952,7 @@ impl App {
                 action,
                 notif.payload.exclusive,
                 notif.payload.id.clone(),
-                notif.server_label.clone(),
+                notif.server_key.clone(),
             )
         };
 
@@ -851,7 +964,7 @@ impl App {
         // Exclusive notifications resolve through a coordinator (remote server
         // or local core); the `Resolved` broadcast then removes the stored copy.
         if let ActionRoute::Coordinated =
-            self.route_action(exclusive, &server_id, &server_label, &action, action_idx)
+            self.route_action(exclusive, &server_id, &server_key, &action, action_idx)
         {
             return;
         }
@@ -1253,6 +1366,8 @@ impl App {
         let dt = (now - self.last_frame_time).as_secs_f32().min(0.1);
         self.last_frame_time = now;
 
+        let ongoing_count = self.store.read().unwrap().ongoing_count();
+        let cards_y = card::popup_cards_y(ongoing_count);
         let (cx, cy) = self.cursor_pos;
 
         // Hover-expand animation: compute hover, animate expand_t, sync expanded flag
@@ -1269,8 +1384,8 @@ impl App {
             let h = card::card_height(list, &message, has_icon, eased_t);
             topmost_hovered = cx >= card::PADDING as f64
                 && cx <= (card::PADDING + card::CARD_W) as f64
-                && cy >= 0.0
-                && cy <= h as f64;
+                && cy >= cards_y as f64
+                && cy <= (cards_y + h) as f64;
 
             // Animate expand_t towards target
             let overflows = card::message_overflows(list, &message, has_icon);
@@ -1296,12 +1411,12 @@ impl App {
                 let first = &self.queue.visible()[0];
                 if !first.payload.actions.is_empty() {
                     let card_h = card::card_height_for(list, first, eased_t);
-                    if card::dismiss_button_rect(first, card::PADDING, 0.0, card::CARD_W)
+                    if card::dismiss_button_rect(first, card::PADDING, cards_y, card::CARD_W)
                         .is_some_and(|r| r.contains(cx, cy))
                     {
                         dismiss_hovered = true;
                     } else if let Some((idx, _)) =
-                        card::action_button_rects(list, first, card::PADDING, 0.0, card_h)
+                        card::action_button_rects(list, first, card::PADDING, cards_y, card_h)
                             .into_iter()
                             .find(|(_, r)| r.contains(cx, cy))
                     {
@@ -1336,9 +1451,10 @@ impl App {
             if let Some(ui) = self.ui.as_mut() {
                 ui.unregister_image(&format!("popup-{}", expired_notif.id));
             }
-            if expired_notif.payload.store_on_expire {
-                self.store.write().unwrap().add(
+            if expired_notif.payload.store_on_expire && expired_notif.payload.lifecycle.is_none() {
+                self.store.write().unwrap().add_from_origin(
                     expired_notif.payload.clone(),
+                    expired_notif.server_key.clone(),
                     expired_notif.server_label.clone(),
                 );
             }
@@ -1356,8 +1472,8 @@ impl App {
             }
         }
 
-        // Hide window if no notifications
-        if self.queue.is_empty() {
+        // Keep the small ongoing-center indicator visible even between popups.
+        if self.queue.is_empty() && ongoing_count == 0 {
             if let Some(window) = &self.window {
                 window.set_visible(false);
             }
@@ -1394,6 +1510,7 @@ impl App {
             layers,
             &font,
             self.queue.visible(),
+            ongoing_count,
             topmost_hovered,
             eased_expand,
             anim_t,
@@ -1484,6 +1601,11 @@ impl ApplicationHandler<AppEvent> for App {
         self.popup_layers = Some(popup_layers);
         self.center_list = Some(center_list);
 
+        if self.store.read().unwrap().ongoing_count() > 0 {
+            self.show_popup_surface();
+            self.needs_redraw = true;
+        }
+
         info!("Renderer initialized, listening on port {}", self.port);
     }
 
@@ -1509,10 +1631,11 @@ impl ApplicationHandler<AppEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::IncomingNotification {
+                server_key,
                 server_label,
                 payload,
             } => {
-                self.handle_notification(server_label, payload);
+                self.handle_notification(server_key, server_label, payload);
             }
             AppEvent::ConnectionStatus {
                 server_url,
@@ -1562,59 +1685,41 @@ impl ApplicationHandler<AppEvent> for App {
                     settings.window.request_redraw();
                 }
             }
-            AppEvent::NotificationResolved(resolved) => {
+            AppEvent::NotificationResolved {
+                server_key,
+                resolved,
+            } => {
                 info!(
                     "Notification {} resolved by {} (success={})",
                     resolved.notification_id, resolved.resolved_by, resolved.success
                 );
-                if let Some(local_id) = self.queue.find_by_server_id(&resolved.notification_id) {
-                    if resolved.success {
-                        let had_more = self.queue.visible().len() > 1;
-                        self.queue.dismiss(local_id);
-                        if had_more && !self.queue.is_empty() {
-                            self.dismiss_anim_start = Some(Instant::now());
-                        }
-                        self.update_tray_icon();
-                    } else if let Some(n) = self.queue.get_mut(local_id) {
-                        // The action ran but failed: mark its button so the user
-                        // can retry, and keep the card on screen. Match by label
-                        // since the resolution doesn't carry the action index;
-                        // duplicate labels resolve to the first match.
-                        if let Some(idx) = n
-                            .payload
-                            .actions
-                            .iter()
-                            .position(|a| a.label == resolved.action_label)
-                            && let Some(s) = n.action_states.get_mut(idx)
-                        {
-                            *s = notification::ActionState::Error;
-                        }
-                    }
-                    self.needs_redraw = true;
-                }
-                // On success, clear the stored (center) copy. On failure, flag
-                // the action so the center renders it red rather than silently
-                // keeping an unchanged card.
                 if resolved.success {
-                    if self
-                        .store
-                        .write()
-                        .unwrap()
-                        .remove_by_server_id(&resolved.notification_id)
-                    {
-                        self.update_tray_icon();
-                        if let Some(center) = &self.center {
-                            center.window.request_redraw();
+                    self.resolve_ongoing_notification(&server_key, &resolved.notification_id);
+                } else {
+                    if let Some(n) = self.queue.visible().iter().find(|n| {
+                        n.server_key == server_key && n.server_id == resolved.notification_id
+                    }) {
+                        let local_id = n.id;
+                        if let Some(n) = self.queue.get_mut(local_id)
+                            && let Some(idx) = n
+                                .payload
+                                .actions
+                                .iter()
+                                .position(|a| a.label == resolved.action_label)
+                            && let Some(state) = n.action_states.get_mut(idx)
+                        {
+                            *state = notification::ActionState::Error;
                         }
+                        self.needs_redraw = true;
                     }
-                } else if self
-                    .store
-                    .write()
-                    .unwrap()
-                    .mark_action_error(&resolved.notification_id, &resolved.action_label)
-                    && let Some(center) = &self.center
-                {
-                    center.window.request_redraw();
+                    if self.store.write().unwrap().mark_action_error(
+                        &server_key,
+                        &resolved.notification_id,
+                        &resolved.action_label,
+                    ) && let Some(center) = &self.center
+                    {
+                        center.window.request_redraw();
+                    }
                 }
             }
             AppEvent::PopupActionResult {
@@ -1631,19 +1736,25 @@ impl ApplicationHandler<AppEvent> for App {
                     self.needs_redraw = true;
                 }
             }
-            AppEvent::NotificationExpired(expired) => {
+            AppEvent::NotificationExpired {
+                server_key,
+                expired,
+            } => {
                 info!("Notification {} expired", expired.notification_id);
                 // TODO: keep card visible and swap action buttons for a
                 // disabled "Timed out" pill. For now we dismiss so stale
                 // buttons don't remain live. See TODO.md.
-                if let Some(local_id) = self.queue.find_by_server_id(&expired.notification_id) {
-                    let had_more = self.queue.visible().len() > 1;
-                    self.queue.dismiss(local_id);
-                    if had_more && !self.queue.is_empty() {
+                if let Some(notification) = self
+                    .queue
+                    .remove_by_key(&server_key, &expired.notification_id)
+                {
+                    if let Some(ui) = self.ui.as_mut() {
+                        ui.unregister_image(&format!("popup-{}", notification.id));
+                    }
+                    if !self.queue.is_empty() {
                         self.dismiss_anim_start = Some(Instant::now());
                     }
                     self.needs_redraw = true;
-                    self.update_tray_icon();
                 }
             }
             AppEvent::IconLoaded {
@@ -1657,13 +1768,15 @@ impl ApplicationHandler<AppEvent> for App {
                 self.toggle_center(event_loop);
             }
             AppEvent::CenterDirty => {
-                // Store changed (HTTP endpoint, or an action result): refresh the
-                // tray count and repaint the center if it's open, rather than
-                // waiting for an incidental redraw.
+                // Store changed via HTTP — center and popup indicator pick it up.
                 self.update_tray_icon();
                 if let Some(center) = &self.center {
                     center.window.request_redraw();
                 }
+                if self.store.read().unwrap().ongoing_count() > 0 {
+                    self.show_popup_surface();
+                }
+                self.needs_redraw = true;
             }
             AppEvent::OpenSettings => {
                 self.open_settings(event_loop);

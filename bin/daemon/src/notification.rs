@@ -76,6 +76,10 @@ pub struct NotificationPayload {
     /// Defaults to true — set to false to suppress center storage.
     #[serde(default = "default_true")]
     pub store_on_expire: bool,
+
+    /// Source-defined lifecycle for stable ongoing notifications.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<cross_notifier_core::NotificationLifecycle>,
 }
 
 /// Internal notification with local state for rendering and lifecycle.
@@ -87,7 +91,10 @@ pub struct Notification {
     /// Server-assigned ID (for exclusive notifications).
     pub server_id: String,
 
-    /// Label of the server that sent this.
+    /// Stable identity of the server that sent this.
+    pub server_key: String,
+
+    /// Display label of the server that sent this.
     pub server_label: String,
 
     /// Original payload.
@@ -116,19 +123,25 @@ pub enum ActionState {
     Error,
 }
 
+fn expires_at_for(payload: &NotificationPayload, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    (payload.duration > 0).then(|| now + chrono::Duration::seconds(payload.duration as i64))
+}
+
 impl Notification {
-    pub fn from_payload(local_id: i64, server_label: String, payload: NotificationPayload) -> Self {
+    pub fn from_payload(
+        local_id: i64,
+        server_key: String,
+        server_label: String,
+        payload: NotificationPayload,
+    ) -> Self {
         let now = Utc::now();
-        let expires_at = if payload.duration > 0 {
-            Some(now + chrono::Duration::seconds(payload.duration as i64))
-        } else {
-            None
-        };
+        let expires_at = expires_at_for(&payload, now);
         let action_count = payload.actions.len();
 
         Self {
             id: local_id,
             server_id: payload.id.clone(),
+            server_key,
             server_label,
             payload,
             icon: None,
@@ -180,12 +193,40 @@ impl NotificationQueue {
         }
     }
 
-    pub fn add(&mut self, server_label: String, payload: NotificationPayload) -> i64 {
+    pub fn add(
+        &mut self,
+        server_key: String,
+        server_label: String,
+        payload: NotificationPayload,
+    ) -> i64 {
         let id = self.next_id;
         self.next_id += 1;
-        let notification = Notification::from_payload(id, server_label, payload);
+        let notification = Notification::from_payload(id, server_key, server_label, payload);
         self.notifications.push(notification);
         id
+    }
+
+    /// Refresh an existing stable notification without extending its original
+    /// popup deadline. Returns its local ID when found.
+    pub fn update_by_key(
+        &mut self,
+        server_key: &str,
+        server_id: &str,
+        server_label: String,
+        payload: NotificationPayload,
+    ) -> Option<i64> {
+        if server_id.is_empty() {
+            return None;
+        }
+        let notification = self
+            .notifications
+            .iter_mut()
+            .find(|n| n.server_key == server_key && n.server_id == server_id)?;
+        notification.server_label = server_label;
+        notification.server_id = payload.id.clone();
+        notification.action_states = vec![ActionState::Idle; payload.actions.len()];
+        notification.payload = payload;
+        Some(notification.id)
     }
 
     pub fn dismiss(&mut self, id: i64) -> Option<Notification> {
@@ -234,19 +275,71 @@ impl NotificationQueue {
         self.notifications.iter_mut().find(|n| n.id == id)
     }
 
-    pub fn find_by_server_id(&self, server_id: &str) -> Option<i64> {
-        self.notifications
+    pub fn remove_by_key(&mut self, server_key: &str, server_id: &str) -> Option<Notification> {
+        let pos = self
+            .notifications
             .iter()
-            .find(|n| n.server_id == server_id)
-            .map(|n| n.id)
+            .position(|n| n.server_key == server_key && n.server_id == server_id)?;
+        Some(self.notifications.remove(pos))
     }
 
-    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.notifications.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.notifications.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn payload(id: &str, title: &str) -> NotificationPayload {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "title": title,
+            "duration": 60
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn stable_update_keeps_local_id_count_and_expiry() {
+        let mut queue = NotificationQueue::new();
+        let id = queue.add("https://one".into(), "One".into(), payload("am-1", "First"));
+        let expiry = queue.visible()[0].expires_at;
+        let updated = queue.update_by_key(
+            "https://one",
+            "am-1",
+            "Renamed".into(),
+            payload("am-1", "Updated"),
+        );
+        assert_eq!(updated, Some(id));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.visible()[0].title(), "Updated");
+        assert_eq!(queue.visible()[0].expires_at, expiry);
+    }
+
+    #[test]
+    fn stable_ids_are_scoped_by_server_key() {
+        let mut queue = NotificationQueue::new();
+        queue.add("https://one".into(), "One".into(), payload("am-1", "One"));
+        queue.add("https://two".into(), "Two".into(), payload("am-1", "Two"));
+        assert!(queue.remove_by_key("https://one", "am-1").is_some());
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.visible()[0].server_key, "https://two");
+    }
+
+    #[test]
+    fn empty_ids_never_update_by_key() {
+        let mut queue = NotificationQueue::new();
+        queue.add("https://one".into(), "One".into(), payload("", "One"));
+        assert_eq!(
+            queue.update_by_key("https://one", "", "One".into(), payload("", "Two")),
+            None
+        );
+        assert_eq!(queue.visible()[0].title(), "One");
     }
 }

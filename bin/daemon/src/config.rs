@@ -4,7 +4,13 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub const DEFAULT_ONGOING_RENOTIFY_MINUTES: u32 = 30;
+
+fn default_ongoing_renotify_minutes() -> u32 {
+    DEFAULT_ONGOING_RENOTIFY_MINUTES
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -18,6 +24,10 @@ pub struct Config {
 
     #[serde(default)]
     pub center_panel: CenterPanelConfig,
+
+    /// Minutes between desktop reminders for a still-ongoing stable alert.
+    #[serde(default = "default_ongoing_renotify_minutes")]
+    pub ongoing_renotify_minutes: u32,
 
     /// Optional calendar integration. `None` (or omitted) disables the
     /// calendar pipeline — no fetches, no reminders. Configuring this
@@ -36,6 +46,21 @@ pub struct Config {
     /// "light scheme, dark panel" is the canonical case.
     #[serde(default, skip_serializing_if = "TrayIconStyle::is_default")]
     pub tray_icon_style: TrayIconStyle,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            servers: Vec::new(),
+            rules: RulesConfig::default(),
+            center_panel: CenterPanelConfig::default(),
+            ongoing_renotify_minutes: DEFAULT_ONGOING_RENOTIFY_MINUTES,
+            calendar: None,
+            debug_font_metrics: false,
+            tray_icon_style: TrayIconStyle::default(),
+        }
+    }
 }
 
 /// User preference for which tray icon variant to render.
@@ -265,5 +290,30 @@ impl Config {
         let data = serde_json::to_string_pretty(self)?;
         std::fs::write(path, data)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_config_defaults_ongoing_renotify_to_thirty_minutes() {
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            config.ongoing_renotify_minutes,
+            DEFAULT_ONGOING_RENOTIFY_MINUTES
+        );
+    }
+
+    #[test]
+    fn ongoing_renotify_interval_round_trips() {
+        let config = Config {
+            ongoing_renotify_minutes: 90,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        let decoded: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.ongoing_renotify_minutes, 90);
     }
 }

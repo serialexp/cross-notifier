@@ -36,6 +36,7 @@ pub fn spawn_client(
     let (action_tx, action_rx) = mpsc::unbounded_channel();
     let connected = Arc::new(AtomicBool::new(false));
 
+    let server_key = url.clone();
     let handle = tokio::spawn(client_loop(
         url,
         secret,
@@ -48,7 +49,7 @@ pub fn spawn_client(
     ));
 
     ClientHandle {
-        server_label,
+        server_key,
         action_tx,
         connected,
         _shutdown: shutdown_tx,
@@ -57,8 +58,8 @@ pub fn spawn_client(
 }
 
 pub struct ClientHandle {
-    /// Label of the server this handle talks to (used to route actions back).
-    server_label: String,
+    /// Stable URL identity of the server this handle talks to.
+    server_key: String,
     /// Sends action resolutions to the client task, which writes them to the
     /// live WebSocket sink.
     action_tx: mpsc::UnboundedSender<ActionMessage>,
@@ -70,9 +71,9 @@ pub struct ClientHandle {
 }
 
 impl ClientHandle {
-    /// True if this handle talks to the server with the given label.
-    pub fn matches_label(&self, label: &str) -> bool {
-        self.server_label == label
+    /// True if this handle talks to the server with the given stable URL key.
+    pub fn matches_server(&self, server_key: &str) -> bool {
+        self.server_key == server_key
     }
 
     /// Attempts to resolve an exclusive notification server-side by sending an
@@ -277,6 +278,7 @@ fn handle_message(
             match serde_json::from_value::<NotificationPayload>(msg.data) {
                 Ok(payload) => {
                     let _ = event_proxy.send_event(AppEvent::IncomingNotification {
+                        server_key: server_url.to_string(),
                         server_label: server_label.to_string(),
                         payload,
                     });
@@ -288,7 +290,10 @@ fn handle_message(
         }
         MessageType::Resolved => match serde_json::from_value::<ResolvedMessage>(msg.data) {
             Ok(resolved) => {
-                let _ = event_proxy.send_event(AppEvent::NotificationResolved(resolved));
+                let _ = event_proxy.send_event(AppEvent::NotificationResolved {
+                    server_key: server_url.to_string(),
+                    resolved,
+                });
             }
             Err(e) => {
                 error!(
@@ -299,7 +304,10 @@ fn handle_message(
         },
         MessageType::Expired => match serde_json::from_value::<ExpiredMessage>(msg.data) {
             Ok(expired) => {
-                let _ = event_proxy.send_event(AppEvent::NotificationExpired(expired));
+                let _ = event_proxy.send_event(AppEvent::NotificationExpired {
+                    server_key: server_url.to_string(),
+                    expired,
+                });
             }
             Err(e) => {
                 error!(

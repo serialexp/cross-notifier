@@ -18,7 +18,17 @@ pub type SharedStore = Arc<std::sync::RwLock<NotificationStore>>;
 pub struct StoredNotification {
     pub id: i64,
     pub payload: NotificationPayload,
+    /// Stable origin identity. Empty for records written before this field existed.
+    #[serde(default)]
+    pub server_key: String,
     pub server_label: String,
+    /// True while the source says this stable notification remains active.
+    #[serde(default)]
+    pub ongoing: bool,
+    /// Last time this ongoing condition was allowed to interrupt the user.
+    /// Missing on legacy records; those fall back to `created_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_notified_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 
     /// Indices of actions whose last invocation failed. Transient UI state so
@@ -26,6 +36,12 @@ pub struct StoredNotification {
     /// button across restarts would be meaningless).
     #[serde(skip)]
     pub errored_actions: HashSet<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OngoingUpsert {
+    pub id: i64,
+    pub should_notify: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -88,14 +104,29 @@ impl NotificationStore {
         }
     }
 
-    /// Add a notification to the store. Returns the assigned store ID.
+    /// Test/legacy convenience for adding a notification without origin data.
+    #[cfg(test)]
     pub fn add(&mut self, payload: NotificationPayload, server_label: String) -> i64 {
+        self.add_from_origin(payload, String::new(), server_label)
+    }
+
+    /// Add a historical notification while preserving its stable origin for
+    /// scoped action routing and resolution.
+    pub fn add_from_origin(
+        &mut self,
+        payload: NotificationPayload,
+        server_key: String,
+        server_label: String,
+    ) -> i64 {
         let id = self.next_id;
         self.next_id += 1;
         self.notifications.push(StoredNotification {
             id,
             payload,
+            server_key,
             server_label,
+            ongoing: false,
+            last_notified_at: None,
             created_at: Utc::now(),
             errored_actions: HashSet::new(),
         });
@@ -104,8 +135,7 @@ impl NotificationStore {
     }
 
     /// Set/clear the transient "this action failed" flag for a stored
-    /// notification by store ID. Used to reset on retry (`errored = false`) and
-    /// to flag a locally-run action that failed. Not persisted.
+    /// notification by store ID. Not persisted.
     pub fn set_action_errored(&mut self, id: i64, action_idx: usize, errored: bool) {
         if let Some(n) = self.notifications.iter_mut().find(|n| n.id == id) {
             if errored {
@@ -116,17 +146,20 @@ impl NotificationStore {
         }
     }
 
-    /// Flag an action as failed by server-assigned ID + label, for when a
-    /// coordinator reports the failure and only the label is known. Returns
-    /// true if it matched a notification and action. Not persisted.
-    pub fn mark_action_error(&mut self, server_id: &str, action_label: &str) -> bool {
+    /// Flag an action as failed by origin-scoped server ID + label. Not persisted.
+    pub fn mark_action_error(
+        &mut self,
+        server_key: &str,
+        server_id: &str,
+        action_label: &str,
+    ) -> bool {
         if server_id.is_empty() {
             return false;
         }
         if let Some(n) = self
             .notifications
             .iter_mut()
-            .find(|n| n.payload.id == server_id)
+            .find(|n| n.server_key == server_key && n.payload.id == server_id)
             && let Some(idx) = n
                 .payload
                 .actions
@@ -137,6 +170,54 @@ impl NotificationStore {
             return true;
         }
         false
+    }
+
+    /// Insert or refresh an ongoing stable notification. Existing records keep
+    /// their local ID and original creation time so repeats do not reorder history.
+    pub fn upsert_ongoing(
+        &mut self,
+        payload: NotificationPayload,
+        server_key: String,
+        server_label: String,
+        now: DateTime<Utc>,
+        renotify_after: chrono::Duration,
+        mark_notified: bool,
+    ) -> OngoingUpsert {
+        if !payload.id.is_empty()
+            && let Some(existing) = self
+                .notifications
+                .iter_mut()
+                .find(|n| n.ongoing && n.server_key == server_key && n.payload.id == payload.id)
+        {
+            existing.payload = payload;
+            existing.server_label = server_label;
+            let last_notified_at = existing.last_notified_at.unwrap_or(existing.created_at);
+            let should_notify = now.signed_duration_since(last_notified_at) >= renotify_after;
+            if should_notify && mark_notified {
+                existing.last_notified_at = Some(now);
+            }
+            let id = existing.id;
+            self.save();
+            return OngoingUpsert { id, should_notify };
+        }
+
+        let id = self.next_id;
+        self.next_id += 1;
+        self.notifications.push(StoredNotification {
+            id,
+            payload,
+            server_key,
+            server_label,
+            ongoing: true,
+            last_notified_at: mark_notified.then_some(now),
+            created_at: now,
+            errored_actions: HashSet::new(),
+        });
+        self.save();
+        OngoingUpsert {
+            id,
+            should_notify: true,
+        }
     }
 
     /// Remove a notification by ID. Returns true if found.
@@ -150,20 +231,16 @@ impl NotificationStore {
         }
     }
 
-    /// Remove a notification by server-assigned ID. Returns true if found.
-    #[allow(dead_code)]
-    pub fn remove_by_server_id(&mut self, server_id: &str) -> bool {
-        if let Some(pos) = self
-            .notifications
-            .iter()
-            .position(|n| n.payload.id == server_id)
-        {
-            self.notifications.remove(pos);
+    /// Remove all records matching a stable origin-scoped notification ID.
+    pub fn remove_by_key(&mut self, server_key: &str, server_id: &str) -> bool {
+        let before = self.notifications.len();
+        self.notifications
+            .retain(|n| !(n.server_key == server_key && n.payload.id == server_id));
+        let changed = self.notifications.len() != before;
+        if changed {
             self.save();
-            true
-        } else {
-            false
         }
+        changed
     }
 
     /// Clear all notifications.
@@ -178,6 +255,18 @@ impl NotificationStore {
 
     pub fn count(&self) -> usize {
         self.notifications.len()
+    }
+
+    pub fn ongoing_count(&self) -> usize {
+        self.notifications.iter().filter(|n| n.ongoing).count()
+    }
+
+    pub fn has_ongoing(&self, server_key: &str, server_id: &str) -> bool {
+        !server_id.is_empty()
+            && self
+                .notifications
+                .iter()
+                .any(|n| n.ongoing && n.server_key == server_key && n.payload.id == server_id)
     }
 
     pub fn get(&self, id: i64) -> Option<&StoredNotification> {
@@ -203,6 +292,7 @@ mod tests {
             actions: Vec::new(),
             exclusive: false,
             store_on_expire: false,
+            lifecycle: None,
         }
     }
 
@@ -324,22 +414,179 @@ mod tests {
     }
 
     #[test]
-    fn test_remove_by_server_id() {
+    fn ongoing_upsert_is_origin_scoped_and_persistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notifications.json");
+        let mut first = make_test_payload("First", "a");
+        first.id = "am-1".to_string();
+        let mut store = NotificationStore::load(path.clone());
+        let now = Utc::now();
+        let inserted = store.upsert_ongoing(
+            first,
+            "https://one".into(),
+            "One".into(),
+            now,
+            chrono::Duration::minutes(30),
+            true,
+        );
+        assert!(inserted.should_notify);
+        let id = inserted.id;
+        let created_at = store.get(id).unwrap().created_at;
+
+        let mut updated = make_test_payload("Updated", "b");
+        updated.id = "am-1".to_string();
+        let refreshed = store.upsert_ongoing(
+            updated,
+            "https://one".into(),
+            "Renamed".into(),
+            now + chrono::Duration::minutes(29),
+            chrono::Duration::minutes(30),
+            true,
+        );
+        assert_eq!(refreshed.id, id);
+        assert!(!refreshed.should_notify);
+        assert_eq!(store.count(), 1);
+        assert_eq!(store.ongoing_count(), 1);
+        assert_eq!(store.get(id).unwrap().created_at, created_at);
+        assert_eq!(store.get(id).unwrap().payload.title, "Updated");
+
+        let loaded = NotificationStore::load(path);
+        assert_eq!(loaded.ongoing_count(), 1);
+        assert_eq!(loaded.get(id).unwrap().server_key, "https://one");
+    }
+
+    #[test]
+    fn ongoing_renotifies_at_threshold_and_persists_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notifications.json");
+        let now = Utc::now();
+        let mut payload = make_test_payload("First", "a");
+        payload.id = "am-1".to_string();
+        let mut store = NotificationStore::load(path.clone());
+        store.upsert_ongoing(
+            payload.clone(),
+            "https://one".into(),
+            "One".into(),
+            now,
+            chrono::Duration::minutes(30),
+            true,
+        );
+        assert!(
+            !store
+                .upsert_ongoing(
+                    payload.clone(),
+                    "https://one".into(),
+                    "One".into(),
+                    now + chrono::Duration::minutes(29),
+                    chrono::Duration::minutes(30),
+                    true,
+                )
+                .should_notify
+        );
+        assert!(
+            store
+                .upsert_ongoing(
+                    payload.clone(),
+                    "https://one".into(),
+                    "One".into(),
+                    now + chrono::Duration::minutes(30),
+                    chrono::Duration::minutes(30),
+                    true,
+                )
+                .should_notify
+        );
+
+        let mut reloaded = NotificationStore::load(path);
+        assert!(
+            !reloaded
+                .upsert_ongoing(
+                    payload,
+                    "https://one".into(),
+                    "One".into(),
+                    now + chrono::Duration::minutes(31),
+                    chrono::Duration::minutes(30),
+                    true,
+                )
+                .should_notify
+        );
+    }
+
+    #[test]
+    fn ongoing_due_check_can_defer_marking_until_popup_is_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let mut payload = make_test_payload("First", "a");
+        payload.id = "am-1".to_string();
+        let mut store = make_test_store(dir.path());
+        store.upsert_ongoing(
+            payload.clone(),
+            "https://one".into(),
+            "One".into(),
+            now,
+            chrono::Duration::minutes(30),
+            true,
+        );
+        let due = now + chrono::Duration::minutes(30);
+        assert!(
+            store
+                .upsert_ongoing(
+                    payload.clone(),
+                    "https://one".into(),
+                    "One".into(),
+                    due,
+                    chrono::Duration::minutes(30),
+                    false,
+                )
+                .should_notify
+        );
+        assert!(
+            store
+                .upsert_ongoing(
+                    payload,
+                    "https://one".into(),
+                    "One".into(),
+                    due,
+                    chrono::Duration::minutes(30),
+                    true,
+                )
+                .should_notify
+        );
+    }
+
+    #[test]
+    fn ongoing_remove_is_scoped_by_server_key() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = make_test_store(dir.path());
-
-        let mut p1 = make_test_payload("A", "a");
-        p1.id = "server-123".to_string();
-        store.add(p1, "s".into());
-
-        let mut p2 = make_test_payload("B", "b");
-        p2.id = "server-456".to_string();
-        store.add(p2, "s".into());
-
-        assert!(store.remove_by_server_id("server-123"));
+        for key in ["https://one", "https://two"] {
+            let mut payload = make_test_payload(key, "message");
+            payload.id = "am-1".to_string();
+            store.upsert_ongoing(
+                payload,
+                key.into(),
+                key.into(),
+                Utc::now(),
+                chrono::Duration::minutes(30),
+                true,
+            );
+        }
+        assert!(store.remove_by_key("https://one", "am-1"));
         assert_eq!(store.count(), 1);
-        assert_eq!(store.list()[0].payload.id, "server-456");
+        assert_eq!(store.list()[0].server_key, "https://two");
+        assert!(!store.remove_by_key("https://one", "am-1"));
+    }
 
-        assert!(!store.remove_by_server_id("nonexistent"));
+    #[test]
+    fn legacy_records_without_ongoing_fields_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notifications.json");
+        std::fs::write(
+            &path,
+            r#"{"notifications":[{"id":1,"payload":{"title":"Old"},"serverLabel":"old","createdAt":"2026-01-01T00:00:00Z"}]}"#,
+        )
+        .unwrap();
+        let store = NotificationStore::load(path);
+        assert_eq!(store.count(), 1);
+        assert_eq!(store.ongoing_count(), 0);
+        assert!(store.list()[0].server_key.is_empty());
     }
 }

@@ -128,19 +128,26 @@ async fn spawn_local_bridge(core: CoreState, event_proxy: EventLoopProxy<AppEven
         while let Some(msg) = rx.recv().await {
             let ev = match msg {
                 OutboundMessage::Notification(n) => AppEvent::IncomingNotification {
+                    server_key: "embedded:local".to_string(),
                     server_label: LOCAL_SERVER_LABEL.to_string(),
                     payload: core_notification_to_payload(n),
                 },
-                OutboundMessage::Resolved(r) => AppEvent::NotificationResolved(ResolvedMessage {
-                    notification_id: r.notification_id,
-                    resolved_by: r.resolved_by,
-                    action_label: r.action_label,
-                    success: r.success,
-                    error: r.error,
-                }),
-                OutboundMessage::Expired(e) => AppEvent::NotificationExpired(ExpiredMessage {
-                    notification_id: e.notification_id,
-                }),
+                OutboundMessage::Resolved(r) => AppEvent::NotificationResolved {
+                    server_key: "embedded:local".to_string(),
+                    resolved: ResolvedMessage {
+                        notification_id: r.notification_id,
+                        resolved_by: r.resolved_by,
+                        action_label: r.action_label,
+                        success: r.success,
+                        error: r.error,
+                    },
+                },
+                OutboundMessage::Expired(e) => AppEvent::NotificationExpired {
+                    server_key: "embedded:local".to_string(),
+                    expired: ExpiredMessage {
+                        notification_id: e.notification_id,
+                    },
+                },
             };
             if event_proxy.send_event(ev).is_err() {
                 break;
@@ -275,6 +282,7 @@ fn core_notification_to_payload(n: cross_notifier_core::Notification) -> Notific
             .collect(),
         exclusive: n.exclusive,
         store_on_expire: n.store_on_expire,
+        lifecycle: n.lifecycle,
     }
 }
 
@@ -411,6 +419,7 @@ mod tests {
             actions: Vec::new(),
             exclusive: false,
             store_on_expire: false,
+            lifecycle: None,
         }
     }
 

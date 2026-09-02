@@ -70,6 +70,7 @@ const ID_CAL_PATH: FocusId = 6_003;
 const ID_CAL_HORIZON: FocusId = 6_010;
 const ID_CAL_REFRESH: FocusId = 6_011;
 const ID_CAL_SNOOZE: FocusId = 6_012;
+const ID_ONGOING_RENOTIFY: FocusId = 7_001;
 const ID_CAL_SUM_HOUR: FocusId = 6_013;
 const ID_CAL_SUM_MIN: FocusId = 6_014;
 
@@ -123,6 +124,7 @@ struct SettingsState {
     autostart_enabled: bool,
     debug_font_metrics: bool,
     tray_icon_style: TrayIconStyle,
+    ongoing_renotify_minutes: u32,
     /// Calendar settings surfaced in the UI. `None` means the feature is
     /// off; populated means the user has chosen a source kind.
     calendar: Option<CalendarEntry>,
@@ -368,6 +370,7 @@ impl SettingsState {
             autostart_enabled: autostart::is_autostart_installed(),
             debug_font_metrics: config.debug_font_metrics,
             tray_icon_style: config.tray_icon_style,
+            ongoing_renotify_minutes: config.ongoing_renotify_minutes,
             calendar: config.calendar.as_ref().map(CalendarEntry::from_config),
             server_feeds,
         }
@@ -443,6 +446,7 @@ impl SettingsState {
                 rules,
             },
             center_panel: CenterPanelConfig::default(),
+            ongoing_renotify_minutes: self.ongoing_renotify_minutes,
             calendar: self.calendar.as_ref().map(CalendarEntry::to_config),
             debug_font_metrics: self.debug_font_metrics,
             tray_icon_style: self.tray_icon_style,
@@ -516,12 +520,31 @@ impl SettingsWindow {
             .expect("Failed to create settings surface");
 
         let state = SettingsState::from_config(config, connection_status);
+        let mut ui_state = UiState::new();
+        let clipboard = std::rc::Rc::new(std::cell::RefCell::new(arboard::Clipboard::new().ok()));
+        ui_state.set_clipboard(
+            {
+                let clipboard = clipboard.clone();
+                move || {
+                    clipboard
+                        .borrow_mut()
+                        .as_mut()
+                        .and_then(|clipboard| clipboard.get_text().ok())
+                        .unwrap_or_default()
+                }
+            },
+            move |text| {
+                if let Some(clipboard) = clipboard.borrow_mut().as_mut() {
+                    let _ = clipboard.set_text(text);
+                }
+            },
+        );
 
         Self {
             window,
             surface,
             state,
-            ui_state: UiState::new(),
+            ui_state,
             layers: LayerStack::with_font_system(host.font_system.clone()),
             input: InputState::default(),
             theme: crate::ui::settings_theme(host.font.clone()),
@@ -647,6 +670,22 @@ impl SettingsWindow {
                         }
                         KeyCode::ControlLeft | KeyCode::ControlRight => {
                             self.input.ctrl_pressed = pressed;
+                        }
+                        #[cfg(target_os = "macos")]
+                        KeyCode::SuperLeft | KeyCode::SuperRight => {
+                            self.input.ctrl_pressed = pressed;
+                        }
+                        KeyCode::KeyA if pressed && self.input.ctrl_pressed => {
+                            self.input.key_select_all = true;
+                        }
+                        KeyCode::KeyX if pressed && self.input.ctrl_pressed => {
+                            self.input.key_cut = true;
+                        }
+                        KeyCode::KeyC if pressed && self.input.ctrl_pressed => {
+                            self.input.key_copy = true;
+                        }
+                        KeyCode::KeyV if pressed && self.input.ctrl_pressed => {
+                            self.input.key_paste = true;
                         }
                         _ => {}
                     }
@@ -836,6 +875,34 @@ fn build_ui(
     section_sep(ui);
     ui.push_debug_scope("settings.rules");
     draw_rules(ui, state, pending_play_sound, content_w);
+    ui.pop_debug_scope();
+
+    section_sep(ui);
+    ui.push_debug_scope("settings.notifications");
+    ui.text("Ongoing notifications:");
+    ui.set_auto_advance(false);
+    ui.text_line("Re-notify every", C_TEXT);
+    number_u32(
+        ui,
+        ID_ONGOING_RENOTIFY,
+        &mut state.ongoing_renotify_minutes,
+        1,
+        1440,
+        126.0,
+        72.0,
+    );
+    ui.push();
+    ui.translate(204.0, 0.0);
+    ui.text_line("minutes", C_DIM);
+    ui.pop();
+    ui.set_auto_advance(true);
+    ui.advance_cursor(28.0);
+    wrapped_line(
+        ui,
+        "Repeated deliveries update the notification center silently until this interval elapses.",
+        C_DIM,
+        content_w,
+    );
     ui.pop_debug_scope();
 
     section_sep(ui);
@@ -1726,6 +1793,7 @@ mod tests {
             "settings.identity",
             "settings.servers",
             "settings.rules",
+            "settings.notifications",
             "settings.calendar",
             "settings.appearance",
             "settings.startup",
@@ -1784,6 +1852,7 @@ mod tests {
                 ],
             },
             center_panel: CenterPanelConfig::default(),
+            ongoing_renotify_minutes: 45,
             calendar: None,
             debug_font_metrics: true,
             tray_icon_style: TrayIconStyle::Dark,
@@ -1864,6 +1933,7 @@ mod tests {
         assert_eq!(result.rules.rules[1].action, RuleAction::Dismiss);
         assert!(result.debug_font_metrics);
         assert_eq!(result.tray_icon_style, TrayIconStyle::Dark);
+        assert_eq!(result.ongoing_renotify_minutes, 45);
     }
 
     #[test]
@@ -1876,6 +1946,10 @@ mod tests {
         assert!(state.servers.is_empty());
         assert!(!state.rules_enabled);
         assert!(state.rules.is_empty());
+        assert_eq!(
+            state.ongoing_renotify_minutes,
+            crate::config::DEFAULT_ONGOING_RENOTIFY_MINUTES
+        );
     }
 
     #[test]

@@ -799,7 +799,10 @@ mod tests {
         StoredNotification {
             id,
             payload,
+            server_key: "test://server".to_string(),
             server_label: "Test server".to_string(),
+            ongoing: false,
+            last_notified_at: None,
             created_at: Utc::now(),
             errored_actions: Default::default(),
         }

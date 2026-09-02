@@ -99,8 +99,10 @@ paths:
           - other firing → `status: "info"`
 
         The `groupKey` field is hashed into a short stable notification
-        id (`am-<11chars>`) so clients can deduplicate Alertmanager's
-        periodic re-fires of the same group rather than stacking them.
+        id (`am-<11chars>`). The server broadcasts only lifecycle transitions:
+        the first firing, its resolution, and a later re-fire. Unchanged firing
+        or resolved re-sends are accepted but suppressed before client/APNS
+        fan-out.
 
         Wire format reference:
           https://prometheus.io/docs/alerting/latest/configuration/#webhook_config
@@ -172,9 +174,10 @@ paths:
           - other firing → `status: "info"`
 
         Each alert's label set is hashed into a short stable notification
-        id (`am-<chars>`) so Grafana's periodic re-sends update the existing
-        notification rather than stacking; the resolved re-send (same
-        labels) collapses onto it.
+        id (`am-<chars>`). The server broadcasts only lifecycle transitions:
+        the first firing, its resolution, and a later re-fire. Unchanged firing
+        or resolved re-sends are accepted but suppressed before client/APNS
+        fan-out.
 
         Wire format reference:
           https://prometheus.io/docs/alerting/latest/alerts_api/
@@ -378,6 +381,9 @@ components:
         status:
           type: string
           enum: [info, success, warning, error]
+          description: Visual severity; independent of the notification lifecycle.
+        lifecycle:
+          $ref: "#/components/schemas/NotificationLifecycle"
         iconData:
           type: string
           description: Base64-encoded image.
@@ -410,6 +416,14 @@ components:
         actions:
           type: array
           items: { $ref: "#/components/schemas/Action" }
+
+    NotificationLifecycle:
+      type: string
+      enum: [ongoing, resolved]
+      description: |
+        Semantic lifecycle of a stable condition, independent of visual
+        `status`. Optional for backward compatibility; absence means the
+        notification has no lifecycle semantics.
 
     Action:
       type: object

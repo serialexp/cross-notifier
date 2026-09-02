@@ -73,6 +73,18 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// Whether a notification represents an active condition or its resolution.
+///
+/// This is separate from [`Notification::status`], which remains the visual
+/// severity (`info`, `warning`, `error`, or `success`). Older senders may omit
+/// lifecycle entirely, so notification consumers must treat it as optional.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum NotificationLifecycle {
+    Ongoing,
+    Resolved,
+}
+
 /// A notification to display on clients.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,6 +98,10 @@ pub struct Notification {
     pub message: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub status: String,
+    /// Alert lifecycle, independent of visual severity. Optional for backward
+    /// compatibility with existing notification producers and consumers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<NotificationLifecycle>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub icon_data: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -196,5 +212,31 @@ impl PendingResponse {
             id,
             status: "pending".to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_lifecycle_is_optional_and_round_trips() {
+        let ordinary = Notification {
+            source: "test".into(),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&ordinary).unwrap();
+        assert!(json.get("lifecycle").is_none());
+        let decoded: Notification = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.lifecycle, None);
+
+        let ongoing = Notification {
+            lifecycle: Some(NotificationLifecycle::Ongoing),
+            ..ordinary
+        };
+        let json = serde_json::to_value(&ongoing).unwrap();
+        assert_eq!(json["lifecycle"], "ongoing");
+        let decoded: Notification = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.lifecycle, Some(NotificationLifecycle::Ongoing));
     }
 }

@@ -32,11 +32,11 @@
 use std::collections::{BTreeMap, HashMap};
 
 use base64::Engine;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::protocol::{Action, Notification};
+use crate::protocol::{Action, Notification, NotificationLifecycle};
 
 /// One Alertmanager v4 webhook payload.
 #[derive(Debug, Clone, Deserialize)]
@@ -112,8 +112,9 @@ impl AlertmanagerWebhook {
     /// description) — that's the only "malformed" case worth rejecting.
     pub fn to_notification(&self) -> Option<Notification> {
         let title = self.derive_title()?;
-        let message = self.derive_message();
-        let status = self.cross_notifier_status();
+        let lifecycle = self.notification_lifecycle();
+        let message = self.derive_message(lifecycle);
+        let status = self.cross_notifier_status(lifecycle);
         let actions = self.derive_actions();
         let id = self.derive_id();
 
@@ -123,6 +124,15 @@ impl AlertmanagerWebhook {
             title,
             message,
             status,
+            lifecycle: Some(lifecycle),
+            // A newly seen ongoing alert gets one brief desktop popup. The daemon
+            // deduplicates repeats by stable ID and consumes resolved updates as
+            // removal tombstones, so neither causes repeated desktop interruption.
+            duration: if lifecycle == NotificationLifecycle::Ongoing {
+                5
+            } else {
+                0
+            },
             actions,
             // Alerts are useful to keep in notification-center history
             // even after they auto-dismiss from the popup.
@@ -131,8 +141,30 @@ impl AlertmanagerWebhook {
         })
     }
 
-    fn cross_notifier_status(&self) -> String {
+    /// Prefer the group status, but tolerate webhook producers that omit it or
+    /// send an unknown value by falling back to the per-alert statuses. A group
+    /// remains ongoing while any constituent alert is firing.
+    fn notification_lifecycle(&self) -> NotificationLifecycle {
         if self.status.eq_ignore_ascii_case("resolved") {
+            return NotificationLifecycle::Resolved;
+        }
+        if self.status.eq_ignore_ascii_case("firing") {
+            return NotificationLifecycle::Ongoing;
+        }
+        if !self.alerts.is_empty()
+            && self
+                .alerts
+                .iter()
+                .all(|alert| alert.status.eq_ignore_ascii_case("resolved"))
+        {
+            NotificationLifecycle::Resolved
+        } else {
+            NotificationLifecycle::Ongoing
+        }
+    }
+
+    fn cross_notifier_status(&self, lifecycle: NotificationLifecycle) -> String {
+        if lifecycle == NotificationLifecycle::Resolved {
             return "success".to_string();
         }
         match self
@@ -172,10 +204,10 @@ impl AlertmanagerWebhook {
         None
     }
 
-    fn derive_message(&self) -> String {
+    fn derive_message(&self, lifecycle: NotificationLifecycle) -> String {
         let mut parts: Vec<String> = Vec::new();
 
-        if self.status.eq_ignore_ascii_case("resolved") {
+        if lifecycle == NotificationLifecycle::Resolved {
             parts.push("Resolved.".to_string());
         }
 
@@ -322,6 +354,12 @@ impl PostableAlert {
             title,
             message,
             status,
+            lifecycle: Some(if resolved {
+                NotificationLifecycle::Resolved
+            } else {
+                NotificationLifecycle::Ongoing
+            }),
+            duration: if resolved { 0 } else { 5 },
             actions,
             // Keep alerts in notification-center history after they
             // auto-dismiss from the popup, same as the webhook path.
@@ -336,6 +374,9 @@ impl PostableAlert {
     /// firing — better to over-notify than to silently swallow a page.
     fn is_resolved(&self, now: DateTime<Utc>) -> bool {
         match DateTime::parse_from_rfc3339(&self.ends_at) {
+            // Alertmanager uses year 1 as its zero-time sentinel for an alert
+            // with no real end. It means ongoing, not resolved in antiquity.
+            Ok(ends) if ends.year() <= 1 => false,
             Ok(ends) => ends.with_timezone(&Utc) <= now,
             Err(_) => false,
         }
@@ -521,7 +562,32 @@ mod tests {
         // Severity stays "page" — but resolved wins.
         let n = w.to_notification().unwrap();
         assert_eq!(n.status, "success");
+        assert_eq!(n.lifecycle, Some(NotificationLifecycle::Resolved));
+        assert_eq!(n.duration, 0);
         assert!(n.message.starts_with("Resolved."));
+    }
+
+    #[test]
+    fn missing_or_unknown_group_status_falls_back_to_alert_statuses() {
+        for status in ["", "unexpected"] {
+            let mut w = sample_firing();
+            w.status = status.to_string();
+            w.alerts[0].status = "resolved".to_string();
+            assert_eq!(
+                w.to_notification().unwrap().lifecycle,
+                Some(NotificationLifecycle::Resolved)
+            );
+        }
+
+        let mut mixed = sample_firing();
+        mixed.status.clear();
+        let mut resolved = mixed.alerts[0].clone();
+        resolved.status = "resolved".to_string();
+        mixed.alerts.push(resolved);
+        assert_eq!(
+            mixed.to_notification().unwrap().lifecycle,
+            Some(NotificationLifecycle::Ongoing)
+        );
     }
 
     #[test]
@@ -765,12 +831,15 @@ mod v2_tests {
     }
 
     #[test]
-    fn empty_or_bad_ends_at_is_treated_as_firing() {
+    fn empty_bad_or_year_one_ends_at_is_treated_as_firing() {
         let mut a = sample_firing();
-        a.ends_at = String::new();
-        assert_eq!(a.to_notification(now()).unwrap().status, "error");
-        a.ends_at = "not-a-timestamp".to_string();
-        assert_eq!(a.to_notification(now()).unwrap().status, "error");
+        for ends_at in ["", "not-a-timestamp", "0001-01-01T00:00:00Z"] {
+            a.ends_at = ends_at.to_string();
+            let n = a.to_notification(now()).unwrap();
+            assert_eq!(n.status, "error");
+            assert_eq!(n.lifecycle, Some(NotificationLifecycle::Ongoing));
+            assert_eq!(n.duration, 5);
+        }
     }
 
     #[test]

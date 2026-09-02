@@ -8,6 +8,8 @@ use crate::protocol::{ExpiredMessage, ResolvedMessage, ServerInfoMessage};
 pub enum AppEvent {
     /// Notification received from server or local HTTP endpoint.
     IncomingNotification {
+        /// Stable origin identity used for deduplication and action routing.
+        server_key: String,
         server_label: String,
         payload: NotificationPayload,
     },
@@ -32,12 +34,18 @@ pub enum AppEvent {
     },
 
     /// Exclusive notification was resolved by another client.
-    NotificationResolved(ResolvedMessage),
+    NotificationResolved {
+        server_key: String,
+        resolved: ResolvedMessage,
+    },
 
     /// Exclusive notification's maxWait elapsed without resolution.
     /// TODO: keep card visible with a disabled "Timed out" pill instead
     /// of dismissing — see TODO.md.
-    NotificationExpired(ExpiredMessage),
+    NotificationExpired {
+        server_key: String,
+        expired: ExpiredMessage,
+    },
 
     /// Icon fetched asynchronously (from URL), ready for GPU upload.
     IconLoaded {
@@ -76,8 +84,12 @@ pub enum AppEvent {
 impl std::fmt::Debug for AppEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::IncomingNotification { server_label, .. } => {
-                write!(f, "IncomingNotification({})", server_label)
+            Self::IncomingNotification {
+                server_key,
+                server_label,
+                ..
+            } => {
+                write!(f, "IncomingNotification({server_label}, {server_key})")
             }
             Self::ConnectionStatus {
                 server_url,
@@ -103,11 +115,25 @@ impl std::fmt::Debug for AppEvent {
                     info.calendars.len()
                 )
             }
-            Self::NotificationResolved(r) => {
-                write!(f, "NotificationResolved({})", r.notification_id)
+            Self::NotificationResolved {
+                server_key,
+                resolved,
+            } => {
+                write!(
+                    f,
+                    "NotificationResolved({}, {})",
+                    resolved.notification_id, server_key
+                )
             }
-            Self::NotificationExpired(e) => {
-                write!(f, "NotificationExpired({})", e.notification_id)
+            Self::NotificationExpired {
+                server_key,
+                expired,
+            } => {
+                write!(
+                    f,
+                    "NotificationExpired({}, {})",
+                    expired.notification_id, server_key
+                )
             }
             Self::IconLoaded {
                 notification_id, ..

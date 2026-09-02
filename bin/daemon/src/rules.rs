@@ -104,6 +104,7 @@ mod tests {
             actions: vec![],
             exclusive: false,
             store_on_expire: true,
+            lifecycle: None,
         }
     }
 
