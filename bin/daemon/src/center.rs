@@ -1,4 +1,4 @@
-// Notification center panel (wgpu-gameui DrawList).
+// Notification center panel (wgpu-gameui DrawList), in the Forge style.
 // A persistent side panel displaying stored notifications with scroll, dismiss, and actions.
 
 use std::collections::HashSet;
@@ -8,11 +8,11 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use wgpu_gameui::layout::{CrossAlign, HStack, LayoutNode, Rect as GRect};
 use wgpu_gameui::{
-    Button, DrawContext, DrawList, FocusState, FontHandle, Icon, InputState, PhosphorIcon,
-    StyleResolver, TextBlock, Theme, WrapMode,
+    Button, DrawContext, DrawList, FocusState, IconKey, Ink, InputState, PhosphorIcon,
+    StyleResolver, SurfacePainter, TextSize, Theme, Tone,
 };
 
-use crate::card::{self, BTN_RADIUS, FONT_SIZE, LINE_H, TEXT_COLOR, line_block, text_rgba};
+use crate::card::{self, CardAction, CardPaint, CardView};
 use crate::gpu::WindowSurface;
 use crate::notification::ActionState;
 use crate::store::{SharedStore, StoredNotification};
@@ -23,64 +23,42 @@ pub const CENTER_W: f32 = 340.0;
 const HEADER_H: f32 = 40.0;
 const CARD_GAP: f32 = 8.0;
 const CARD_PADDING: f32 = 10.0;
+const CARD_W: f32 = CENTER_W - CARD_PADDING * 2.0;
 const SCROLL_SPEED: f32 = 28.0;
 const SCROLL_BAR_W: f32 = 6.0;
 const SCROLL_BAR_MIN_H: f32 = 24.0;
 const SLIDE_DURATION_MS: f32 = 200.0;
-const CARD_RADIUS: f32 = 6.0;
-
-// Colors. `TEXT_COLOR` and the `BTN_RADIUS` corner radius are shared with the
-// popup via `card` so the two surfaces stay visually in lockstep.
-const PANEL_BG: [f32; 4] = [0.078, 0.078, 0.098, 0.92];
-const HEADER_TEXT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
-const MUTED_TEXT: [f32; 4] = [0.5, 0.5, 0.5, 1.0];
-const CARD_BG: [f32; 4] = [0.15, 0.15, 0.17, 0.92];
-const CARD_BG_HOVER: [f32; 4] = [0.20, 0.20, 0.24, 0.92];
-const CLEAR_BTN_BG: [f32; 4] = [0.25, 0.25, 0.28, 1.0];
-const CLEAR_BTN_HOVER: [f32; 4] = [0.5, 0.3, 0.3, 1.0];
-const CLOSE_BTN_HOVER: [f32; 4] = [0.35, 0.35, 0.38, 1.0];
-const SCROLL_BAR_COLOR: [f32; 4] = [0.4, 0.4, 0.4, 0.5];
-const EMPTY_TEXT: [f32; 4] = [0.4, 0.4, 0.4, 1.0];
-const HEADER_BUTTON_H: f32 = 24.0;
-const CLOSE_BUTTON_W: f32 = 24.0;
 const HEADER_BUTTON_GAP: f32 = 8.0;
+/// The panel is the theme's backdrop at this opacity, so the cards (panel
+/// surfaces) read as raised above it.
+const PANEL_ALPHA: f32 = 0.95;
 
-fn header_theme(font: &FontHandle) -> Theme {
-    let mut theme = Theme::default();
-    theme.font = Some(font.clone());
-    theme.font_size = FONT_SIZE;
-    theme.padding = 8.0;
-    theme.button_height = HEADER_BUTTON_H;
-    theme.button = CLEAR_BTN_BG;
-    theme.button_hover = CLEAR_BTN_HOVER;
-    theme.button_pressed = CLEAR_BTN_HOVER;
-    theme.button_border = [0.0; 4];
-    theme.border_width = 0.0;
-    theme.border_radius = BTN_RADIUS;
-    theme.text = HEADER_TEXT;
-    theme.animation_duration = 0.0;
-    theme
+fn close_key() -> IconKey {
+    IconKey::new(PhosphorIcon::X, IconKey::TOOLBAR).tone(Tone::Ghost)
 }
 
-fn header_button_rects(list: &mut DrawList, font: &FontHandle, x_offset: f32) -> (GRect, GRect) {
-    let theme = header_theme(font);
-    let clear_size = Button::new("Clear All").intrinsic_size(list, &StyleResolver::new(&theme));
+fn header_button_rects(list: &mut DrawList, theme: &Theme, x_offset: f32) -> (GRect, GRect) {
+    let s = StyleResolver::new(theme);
+    let clear_size = Button::new("Clear All").intrinsic_size(list, &s);
+    let [close_w, close_h] = close_key().outer_size(&s);
     let layout = HStack::new(HEADER_BUTTON_GAP)
-        .child_fill(HEADER_BUTTON_H)
+        .child_fill(clear_size.1)
         .child(clear_size.0, clear_size.1)
         .align(CrossAlign::Center)
-        .child(CLOSE_BUTTON_W, HEADER_BUTTON_H)
+        .child(close_w, close_h)
         .align(CrossAlign::Center)
         .layout(GRect::new(x_offset, 0.0, CENTER_W - 8.0, HEADER_H));
     (layout.get(2), layout.get(3))
 }
 
-// Action-button geometry + styling is shared with the popup toast; see `card`.
-use card::{ACTION_BTN_GAP, ACTION_BTN_H, ACTION_BTN_PAD_X};
-
 /// Stable atlas key for a stored notification's icon.
 fn icon_key(id: i64) -> String {
     format!("center-{id}")
+}
+
+/// Smoothstep easing for the hover-expand animation.
+fn ease(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// CPU-only state needed to lay out and build a notification-center frame.
@@ -123,9 +101,10 @@ impl CenterFrameState {
     fn build_frame(
         &mut self,
         list: &mut DrawList,
-        font: &FontHandle,
+        theme: &Theme,
         notifications: &[StoredNotification],
     ) {
+        let s = StyleResolver::new(theme);
         let slide_offset = (1.0 - self.slide_t) * CENTER_W;
         let content_y = HEADER_H;
         let content_h = self.panel_h - HEADER_H;
@@ -134,56 +113,54 @@ impl CenterFrameState {
         // viewport, so name the aggregate without declaring the viewport as a
         // hard allocation boundary.
         list.push_debug_scope("center.panel");
-        list.quad(slide_offset, 0.0, CENTER_W, self.panel_h, PANEL_BG);
+        let bg = theme.background;
+        list.quad(
+            slide_offset,
+            0.0,
+            CENTER_W,
+            self.panel_h,
+            [bg[0], bg[1], bg[2], PANEL_ALPHA],
+        );
+        // Hard left edge against the desktop.
+        list.quad(slide_offset, 0.0, 1.0, self.panel_h, theme.panel_border);
         list.push_debug_scope_rect(
             "center.header",
             GRect::new(slide_offset, 0.0, CENTER_W, HEADER_H),
         );
-        self.draw_header(list, font, slide_offset, CENTER_W, notifications.is_empty());
+        self.draw_header(list, theme, slide_offset, notifications.is_empty());
         list.pop_debug_scope();
 
         if notifications.is_empty() {
             let text = "No notifications";
-            let tw = card::measure_w(list, text);
+            let tw = s.sans_width(list, text, TextSize::Row);
             let tx = slide_offset + (CENTER_W - tw) * 0.5;
             let ty = content_y + content_h * 0.4;
-            list.text(line_block(font, text, tx, ty, CENTER_W, EMPTY_TEXT));
+            list.text(s.sans_block(text, tx, ty, TextSize::Row, Ink::Dim));
         } else {
-            self.content_height = self.calculate_content_height(notifications, list);
+            self.content_height = self.calculate_content_height(notifications, list, theme);
             let max_scroll = (self.content_height - content_h).max(0.0);
             self.scroll_offset = self.scroll_offset.clamp(0.0, max_scroll);
 
             list.push_clip_viewport(GRect::new(slide_offset, content_y, CENTER_W, content_h));
-            let mut y = content_y - self.scroll_offset;
+            // Cards start a gap below the header divider.
+            let mut y = content_y + CARD_GAP - self.scroll_offset;
             for notification in notifications {
-                let expand_t = self
-                    .expand_states
-                    .get(&notification.id)
-                    .copied()
-                    .unwrap_or(0.0);
-                let eased = expand_t * expand_t * (3.0 - 2.0 * expand_t);
-                let card_h = self.center_card_height(
+                let view = self.view(notification);
+                let expand_t = self.expand_t(notification.id);
+                let card_h = card::card_height(list, theme, &view, CARD_W, expand_t);
+                let rect = GRect::new(slide_offset + CARD_PADDING, y, CARD_W, card_h);
+                list.push_debug_scope_rect(format!("center.card.{}", notification.id), rect);
+                card::draw_card(
                     list,
-                    notification,
-                    self.icon_ids.contains(&notification.id),
-                    eased,
-                );
-                list.push_debug_scope_rect(
-                    format!("center.card.{}", notification.id),
-                    GRect::new(
-                        slide_offset + CARD_PADDING,
-                        y,
-                        CENTER_W - CARD_PADDING * 2.0,
-                        card_h,
-                    ),
-                );
-                self.draw_center_card(
-                    list,
-                    font,
-                    slide_offset + CARD_PADDING,
-                    y,
-                    CENTER_W - CARD_PADDING * 2.0,
-                    notification,
+                    theme,
+                    &view,
+                    CardPaint {
+                        rect,
+                        expand_t,
+                        hovered: self.hovered_card_id == Some(notification.id),
+                        controls: Some((self.cursor_pos.0 as f32, self.cursor_pos.1 as f32)),
+                        shadow: false,
+                    },
                 );
                 list.pop_debug_scope();
                 y += card_h + CARD_GAP;
@@ -192,11 +169,45 @@ impl CenterFrameState {
 
             if self.content_height > content_h {
                 list.push_debug_scope("center.scrollbar");
-                self.draw_scroll_bar(list, slide_offset, content_y, content_h);
+                self.draw_scroll_bar(list, theme, slide_offset, content_y, content_h);
                 list.pop_debug_scope();
             }
         }
         list.pop_debug_scope();
+    }
+
+    /// The card for a stored notification.
+    fn view<'a>(&self, notif: &'a StoredNotification) -> CardView<'a> {
+        CardView {
+            title: &notif.payload.title,
+            message: &notif.payload.message,
+            meta: format_source_line(notif),
+            severity: card::severity(&notif.payload.status),
+            icon_key: self
+                .icon_ids
+                .contains(&notif.id)
+                .then(|| icon_key(notif.id)),
+            // The center only tracks per-action failure; everything else is idle.
+            actions: notif
+                .payload
+                .actions
+                .iter()
+                .enumerate()
+                .map(|(i, action)| CardAction {
+                    label: &action.label,
+                    state: notif
+                        .errored_actions
+                        .contains(&i)
+                        .then_some(ActionState::Error),
+                })
+                .collect(),
+            closable: false,
+        }
+    }
+
+    /// Eased hover-expand progress of a card.
+    fn expand_t(&self, id: i64) -> f32 {
+        ease(self.expand_states.get(&id).copied().unwrap_or(0.0))
     }
 }
 
@@ -346,7 +357,7 @@ impl CenterState {
 
     /// Advance animations and build this frame's draw list. The caller presents
     /// `self.surface` via `ui::render_surface` afterwards.
-    pub fn build(&mut self, list: &mut DrawList, font: &FontHandle, store: &SharedStore, dt: f32) {
+    pub fn build(&mut self, list: &mut DrawList, theme: &Theme, store: &SharedStore, dt: f32) {
         // Update slide animation
         if let Some(start) = self.slide_start {
             let elapsed = start.elapsed().as_secs_f32() * 1000.0;
@@ -377,74 +388,52 @@ impl CenterState {
         self.frame.update_hover(
             notifications,
             list,
-            font,
+            theme,
             cx as f32 - slide_offset,
             cy as f32,
         );
-        self.frame.update_expand(notifications, list, dt);
-        self.frame.build_frame(list, font, notifications);
+        self.frame.update_expand(notifications, list, theme, dt);
+        self.frame.build_frame(list, theme, notifications);
     }
 }
 
 impl CenterFrameState {
-    fn draw_header(
-        &self,
-        list: &mut DrawList,
-        font: &FontHandle,
-        x_offset: f32,
-        panel_w: f32,
-        is_empty: bool,
-    ) {
-        // Title
+    fn draw_header(&self, list: &mut DrawList, theme: &Theme, x_offset: f32, is_empty: bool) {
+        let s = StyleResolver::new(theme);
         let title = "Notifications";
-        let tx = x_offset + CARD_PADDING;
-        let ty = (HEADER_H - LINE_H) * 0.5;
-        list.text(line_block(font, title, tx, ty, panel_w, HEADER_TEXT));
+        let block = s.sans_block(title, 0.0, 0.0, TextSize::Menu, Ink::Title);
+        let title_h = list.measure_block(&block).1;
+        list.text(s.sans_block(
+            title,
+            x_offset + CARD_PADDING,
+            (HEADER_H - title_h) * 0.5,
+            TextSize::Menu,
+            Ink::Title,
+        ));
+        // Divider between the header and the scrolling list.
+        list.quad(x_offset, HEADER_H - 1.0, CENTER_W, 1.0, theme.panel_border);
 
-        // Header actions are real gameui buttons laid out by an HStack. Clear All
-        // uses the button's intrinsic (fit-content) width; the icon-only close
-        // button keeps a compact fixed square allocation.
-        let (clear_rect, close_rect) = header_button_rects(list, font, x_offset);
+        // Header actions are real gameui keys laid out by an HStack. Clear All
+        // uses the button's intrinsic (fit-content) width.
+        let (clear_rect, close_rect) = header_button_rects(list, theme, x_offset);
         let input = InputState {
             mouse_x: self.cursor_pos.0 as f32,
             mouse_y: self.cursor_pos.1 as f32,
             ..Default::default()
         };
         let mut focus = FocusState::new();
-
+        let mut ctx = DrawContext::new(list, &mut focus, theme, &input, CENTER_W, HEADER_H);
         if !is_empty {
-            let theme = header_theme(font);
-            let mut ctx = DrawContext::new(list, &mut focus, &theme, &input, panel_w, HEADER_H);
             Button::new("Clear All").draw(clear_rect, &mut ctx);
         }
-
-        let mut close_theme = header_theme(font);
-        // Match the panel while idle so the button has valid chrome without a
-        // visible tile; hover still reveals the affordance.
-        close_theme.button = PANEL_BG;
-        close_theme.button_hover = CLOSE_BTN_HOVER;
-        close_theme.button_pressed = CLOSE_BTN_HOVER;
-        {
-            let mut ctx =
-                DrawContext::new(list, &mut focus, &close_theme, &input, panel_w, HEADER_H);
-            Button::new("").draw(close_rect, &mut ctx);
-        }
-        let icon_rect = GRect::new(
-            close_rect.x + 4.0,
-            close_rect.y + 4.0,
-            close_rect.width - 8.0,
-            close_rect.height - 8.0,
-        );
-        Icon::new(PhosphorIcon::X)
-            .tint(HEADER_TEXT)
-            .draw(icon_rect, list);
+        close_key().draw(close_rect, &mut ctx);
     }
 
     fn update_hover(
         &mut self,
         notifications: &[StoredNotification],
         list: &mut DrawList,
-        font: &FontHandle,
+        theme: &Theme,
         cx: f32,
         cy: f32,
     ) {
@@ -453,7 +442,7 @@ impl CenterFrameState {
         self.hovered_close = false;
         self.hovered_action = None;
 
-        let (clear_rect, close_rect) = header_button_rects(list, font, 0.0);
+        let (clear_rect, close_rect) = header_button_rects(list, theme, 0.0);
         if close_rect.contains(cx, cy) {
             self.hovered_close = true;
             return;
@@ -469,35 +458,17 @@ impl CenterFrameState {
             return;
         }
 
-        let mut y = HEADER_H - self.scroll_offset;
+        let mut y = HEADER_H + CARD_GAP - self.scroll_offset;
         for notif in notifications {
-            let has_icon = self.icon_ids.contains(&notif.id);
-            let expand_t = self.expand_states.get(&notif.id).copied().unwrap_or(0.0);
-            let eased = expand_t * expand_t * (3.0 - 2.0 * expand_t);
-            let card_h = self.center_card_height(list, notif, has_icon, eased);
-            let card_w = CENTER_W - CARD_PADDING * 2.0;
-
-            if cy >= y && cy < y + card_h && cx >= CARD_PADDING && cx < CARD_PADDING + card_w {
+            let view = self.view(notif);
+            let card_h = card::card_height(list, theme, &view, CARD_W, self.expand_t(notif.id));
+            let rect = GRect::new(CARD_PADDING, y, CARD_W, card_h);
+            if rect.contains(cx, cy) {
                 self.hovered_card_id = Some(notif.id);
-
-                // Action buttons
-                if !notif.payload.actions.is_empty() {
-                    let actions_y = y + card_h - CARD_PADDING - ACTION_BTN_H;
-                    let mut ax = CARD_PADDING + card::STATUS_BAR_W + CARD_PADDING;
-                    for (i, action) in notif.payload.actions.iter().enumerate() {
-                        let btn_w = card::measure_w(list, &action.label) + ACTION_BTN_PAD_X * 2.0;
-                        if cx >= ax
-                            && cx <= ax + btn_w
-                            && cy >= actions_y
-                            && cy <= actions_y + ACTION_BTN_H
-                        {
-                            self.hovered_action = Some((notif.id, i));
-                            return;
-                        }
-                        ax += btn_w + ACTION_BTN_GAP;
-                    }
-                }
-
+                self.hovered_action = card::action_rects(list, theme, &view, rect)
+                    .iter()
+                    .position(|r| r.contains(cx, cy))
+                    .map(|i| (notif.id, i));
                 return;
             }
             y += card_h + CARD_GAP;
@@ -515,13 +486,13 @@ impl CenterFrameState {
         &mut self,
         notifications: &[StoredNotification],
         list: &mut DrawList,
+        theme: &Theme,
         dt: f32,
     ) {
         const EXPAND_SPEED: f32 = 6.0;
 
         for notif in notifications {
-            let has_icon = self.icon_ids.contains(&notif.id);
-            let overflows = card::message_overflows(list, &notif.payload.message, has_icon);
+            let overflows = card::message_overflows(list, theme, &self.view(notif), CARD_W);
             let is_hovered = self.hovered_card_id == Some(notif.id);
             let target = if is_hovered && overflows { 1.0 } else { 0.0 };
 
@@ -534,161 +505,28 @@ impl CenterFrameState {
         }
     }
 
-    fn center_card_height(
-        &self,
-        list: &mut DrawList,
-        notif: &StoredNotification,
-        has_icon: bool,
-        expand_t: f32,
-    ) -> f32 {
-        let base = card::card_height(list, &notif.payload.message, has_icon, expand_t);
-        // Add space for action buttons if present
-        if notif.payload.actions.is_empty() {
-            base
-        } else {
-            base + ACTION_BTN_H + card::SECTION_GAP
-        }
-    }
-
     fn calculate_content_height(
         &self,
         notifications: &[StoredNotification],
         list: &mut DrawList,
+        theme: &Theme,
     ) -> f32 {
-        let mut h = 0.0;
+        let mut h = CARD_GAP;
         for notif in notifications {
-            let has_icon = self.icon_ids.contains(&notif.id);
-            let expand_t = self.expand_states.get(&notif.id).copied().unwrap_or(0.0);
-            let eased = expand_t * expand_t * (3.0 - 2.0 * expand_t);
-            h += self.center_card_height(list, notif, has_icon, eased) + CARD_GAP;
+            let view = self.view(notif);
+            h += card::card_height(list, theme, &view, CARD_W, self.expand_t(notif.id)) + CARD_GAP;
         }
         h
     }
 
-    fn draw_center_card(
+    fn draw_scroll_bar(
         &self,
         list: &mut DrawList,
-        font: &FontHandle,
-        x: f32,
-        y: f32,
-        card_w: f32,
-        notif: &StoredNotification,
-    ) -> f32 {
-        let has_icon = self.icon_ids.contains(&notif.id);
-        let expand_t = self.expand_states.get(&notif.id).copied().unwrap_or(0.0);
-        let eased = expand_t * expand_t * (3.0 - 2.0 * expand_t);
-        let h = self.center_card_height(list, notif, has_icon, eased);
-        let is_hovered = self.hovered_card_id == Some(notif.id);
-
-        // Card background
-        let bg = if is_hovered { CARD_BG_HOVER } else { CARD_BG };
-        list.rounded_rect(GRect::new(x, y, card_w, h), CARD_RADIUS, bg);
-
-        // Status bar (left edge). Draw the visible strip directly instead of a
-        // wider rounded underlay masked by background geometry.
-        list.rounded_rect(
-            GRect::new(x, y, card::STATUS_BAR_W, h),
-            card::STATUS_BAR_W * 0.5,
-            card::status_color(&notif.payload.status),
-        );
-
-        // Icon
-        let content_x = x + card::STATUS_BAR_W + CARD_PADDING;
-        let icon_space = if has_icon {
-            list.icon(
-                &icon_key(notif.id),
-                content_x,
-                y + CARD_PADDING,
-                card::ICON_SIZE,
-                card::ICON_SIZE,
-            );
-            card::ICON_SIZE + 8.0
-        } else {
-            0.0
-        };
-
-        let tx = content_x + icon_space;
-        let max_text_w = card_w - CARD_PADDING * 2.0 - card::STATUS_BAR_W - icon_space;
-        let mut ty = y + CARD_PADDING;
-
-        // Title
-        list.text(line_block(
-            font,
-            &notif.payload.title,
-            tx,
-            ty,
-            max_text_w,
-            TEXT_COLOR,
-        ));
-        ty += LINE_H + card::SECTION_GAP;
-
-        // Message with expand — one wrapped block, vertically clipped to reveal height.
-        let message = &notif.payload.message;
-        if !message.trim().is_empty() {
-            let (_, full_h) = list.measure_text(message, FONT_SIZE, Some(max_text_w));
-            let total_lines = (full_h / LINE_H).round().max(1.0);
-            let collapsed = total_lines.min(2.0);
-            let msg_lines = collapsed + (total_lines - collapsed) * eased;
-            let msg_h = msg_lines * LINE_H;
-
-            let c = text_rgba(TEXT_COLOR);
-            list.push_clip_viewport(GRect::new(tx, ty, max_text_w, msg_h));
-            list.text(
-                TextBlock::new(message, tx, ty)
-                    .with_size(FONT_SIZE)
-                    .with_max_width(max_text_w)
-                    .with_wrap(WrapMode::WordOrGlyph)
-                    .with_rgba(c[0], c[1], c[2], c[3])
-                    .with_font(font.clone()),
-            );
-            list.pop_clip();
-            ty += msg_h;
-        }
-        ty += card::SECTION_GAP;
-
-        // Source + time ago
-        let source_line = format_source_line(notif);
-        list.text(line_block(
-            font,
-            &source_line,
-            tx,
-            ty,
-            max_text_w,
-            MUTED_TEXT,
-        ));
-
-        // Action buttons
-        if !notif.payload.actions.is_empty() {
-            let actions_y = y + h - CARD_PADDING - ACTION_BTN_H;
-            let mut ax = tx;
-            for (i, action) in notif.payload.actions.iter().enumerate() {
-                let btn_w = card::measure_w(list, &action.label) + ACTION_BTN_PAD_X * 2.0;
-                let hovered = self.hovered_action == Some((notif.id, i));
-                // The center only tracks per-action failure; everything else is
-                // idle. The popup's full ActionState lifecycle maps the same way.
-                let state = notif
-                    .errored_actions
-                    .contains(&i)
-                    .then_some(ActionState::Error);
-                card::draw_action_button(
-                    list,
-                    font,
-                    ax,
-                    actions_y,
-                    btn_w,
-                    ACTION_BTN_H,
-                    &action.label,
-                    state,
-                    hovered,
-                );
-                ax += btn_w + ACTION_BTN_GAP;
-            }
-        }
-
-        h
-    }
-
-    fn draw_scroll_bar(&self, list: &mut DrawList, x_offset: f32, content_y: f32, content_h: f32) {
+        theme: &Theme,
+        x_offset: f32,
+        content_y: f32,
+        content_h: f32,
+    ) {
         let total = self.content_height;
         if total <= 0.0 {
             return;
@@ -703,12 +541,26 @@ impl CenterFrameState {
             content_y
         };
 
-        let bar_x = x_offset + CENTER_W - SCROLL_BAR_W - 2.0;
-        list.rounded_rect(
-            GRect::new(bar_x, thumb_y, SCROLL_BAR_W, thumb_h),
-            SCROLL_BAR_W * 0.5,
-            SCROLL_BAR_COLOR,
+        // Forge's idle scrollbar thumb.
+        let chrome = theme.chrome.scrollbar;
+        let style = chrome.thumb[0];
+        let rect = GRect::new(
+            x_offset + CENTER_W - SCROLL_BAR_W - 2.0,
+            thumb_y,
+            SCROLL_BAR_W,
+            thumb_h,
         );
+        let mut painter = SurfacePainter::new(
+            list,
+            rect,
+            rect.inset(style.border_widths.left),
+            style.corner_radii,
+            style,
+            &chrome.thumb_insets[0],
+            &[],
+        );
+        painter.paint_pre_content();
+        painter.paint_post_content();
     }
 }
 
@@ -723,9 +575,9 @@ pub enum CenterClick {
 fn format_source_line(notif: &StoredNotification) -> String {
     let time_ago = format_time_ago(notif.created_at);
     if notif.payload.source.is_empty() {
-        format!("{} - {}", notif.server_label, time_ago)
+        format!("{} · {}", notif.server_label, time_ago)
     } else {
-        format!("{} - {}", notif.payload.source, time_ago)
+        format!("{} · {}", notif.payload.source, time_ago)
     }
 }
 
@@ -767,17 +619,9 @@ mod tests {
     use crate::notification::{Action, NotificationPayload};
     use chrono::Duration;
     use wgpu_gameui::debug::LintConfig;
-    use wgpu_gameui::{DebugReport, HeadlessGpu, load_font_bytes, shared_font_system, write_png};
+    use wgpu_gameui::{DebugReport, HeadlessGpu, shared_font_system, write_png};
 
     const TEST_HEIGHT: f32 = 500.0;
-
-    fn test_font() -> FontHandle {
-        load_font_bytes(
-            &shared_font_system(),
-            include_bytes!("../fonts/Hack-Regular.ttf"),
-        )
-        .expect("embedded test font must load")
-    }
 
     fn stored(id: i64, message: &str, actions: &[&str]) -> StoredNotification {
         let mut payload: NotificationPayload = serde_json::from_str("{}").unwrap();
@@ -813,7 +657,7 @@ mod tests {
         let mut state = CenterFrameState::new(TEST_HEIGHT);
         state.slide_t = 1.0;
         state.scroll_offset = scroll;
-        state.build_frame(&mut list, &test_font(), notifications);
+        state.build_frame(&mut list, &crate::ui::theme(), notifications);
         // Scroll content intentionally has world-space bounds outside the screen;
         // viewport clipping remains validated separately.
         let lints = LintConfig {
@@ -842,8 +686,7 @@ mod tests {
         let report = DebugReport::measured(&mut list, GRect::new(0.0, 0.0, CENTER_W, TEST_HEIGHT));
         let clear_all = report.node("\"Clear All\"").expect("Clear All text node");
         assert!(report.node("Button \"Clear All\"").is_some());
-        assert!(report.node("Button").is_some());
-        assert!(report.node("Icon").is_some());
+        assert!(report.node("IconKey X").is_some(), "{}", report.to_text());
         assert_eq!(list.icons_msdf.len(), 1);
         assert!(
             !report.problems().iter().any(|problem| {
@@ -912,7 +755,7 @@ mod tests {
         let mut list = gpu.draw_list();
         let mut state = CenterFrameState::new(TEST_HEIGHT);
         state.slide_t = 1.0;
-        state.build_frame(&mut list, &test_font(), &notifications);
+        state.build_frame(&mut list, &crate::ui::theme(), &notifications);
         let report = DebugReport::measured(&mut list, GRect::new(0.0, 0.0, CENTER_W, TEST_HEIGHT));
         report.assert_clean();
         let output = std::path::Path::new("target/ui-screenshots/center");
@@ -920,7 +763,7 @@ mod tests {
         let pixels = gpu.capture_on(
             &list,
             (CENTER_W as u32, TEST_HEIGHT as u32),
-            wgpu::Color::TRANSPARENT,
+            wgpu_gameui::Srgb::TRANSPARENT,
         );
         write_png(
             output.join("frame.png"),

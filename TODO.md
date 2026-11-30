@@ -12,3 +12,12 @@ Touches:
 - `daemon/src/notification.rs` — add a `timed_out: bool` state on the in-memory notification.
 - Action button rendering (search for where `payload.actions` are drawn) — branch on `timed_out`.
 - `daemon/src/main.rs::AppEvent::NotificationExpired` — set the flag instead of dismissing.
+
+## wgpu-gameui: SurfacePainter draws zero-thickness structural lines
+
+Forge's `FloatingSurfaceChrome` (toast, curve key, ...) pads `lines` with
+zero-thickness placeholders. `SurfacePainter::paint_post_content` passes
+them to `edge_line`, which counts each as a dropped degenerate primitive,
+so `DebugReport` flags every toast as `dropped_degenerate`. The daemon
+filters them out in `card.rs::paint_surface`; the proper fix is to skip
+`thickness <= 0` lines inside `SurfacePainter` (or use `Option` slots).

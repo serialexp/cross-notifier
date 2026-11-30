@@ -1,5 +1,5 @@
 // System tray icon with context menu.
-// Uses tray-icon + muda (re-exported via tray_icon::menu).
+// Uses tray-icon and its menu module (muda, re-exported as tray_icon::menu).
 //
 // On macOS, the tray icon must be created on the main thread after the event loop starts.
 // On Linux, tray-icon requires a GTK event loop. Since winit doesn't use GTK, we spawn

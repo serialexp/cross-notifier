@@ -35,7 +35,6 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 
 use app::AppEvent;
-use card::CARD_W;
 use config::Config;
 use cross_notifier_calendar::{CalendarHandleSlot, CalendarService};
 use cross_notifier_core::{ActionMessage as CoreActionMessage, CoreState};
@@ -47,8 +46,13 @@ use tray::TrayState;
 use ui::UiHost;
 use wgpu_gameui::{DrawList, LayerStack};
 
-const NOTIFICATION_W: u32 = (CARD_W + card::PADDING * 2.0) as u32;
+const NOTIFICATION_W: u32 = card::POPUP_W as u32;
 const DEFAULT_PORT: u16 = 9876;
+
+/// Smoothstep easing for the popup's hover-expand animation.
+fn ease(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
 
 struct App {
     event_proxy: EventLoopProxy<AppEvent>,
@@ -287,10 +291,15 @@ impl App {
             let pos = mon.position();
             let scale = mon.scale_factor();
             let phys_w = (NOTIFICATION_W as f64 * scale) as i32;
-            // Top-right corner with padding
+            // Top-right corner. The window carries a transparent
+            // `card::MARGIN` on every side for the card shadow, so the card
+            // itself lands 26px from the right edge and 40px from the top
+            // (below the macOS menu bar).
+            let edge_x = 26.0 - card::MARGIN as f64;
+            let edge_y = 40.0 - card::MARGIN as f64;
             (
-                pos.x + size.width as i32 - phys_w - (16.0 * scale) as i32,
-                pos.y + (40.0 * scale) as i32, // Below menu bar on macOS
+                pos.x + size.width as i32 - phys_w - (edge_x * scale) as i32,
+                pos.y + (edge_y * scale) as i32,
             )
         } else {
             (100, 100)
@@ -568,29 +577,28 @@ impl App {
                 Some(layers) => layers.base_mut(),
                 None => return,
             };
+            let theme = &self.ui.as_ref().unwrap().theme;
             let first = &self.queue.visible()[0];
             let id = first.id;
-            let x = card::PADDING;
+            let view = card::CardView::popup(first);
             let ongoing_count = self.store.read().unwrap().ongoing_count();
-            let y = card::popup_cards_y(ongoing_count);
-            let w = card::CARD_W;
-            let h = card::card_height_for(list, first, self.expand_t);
+            let rect =
+                card::popup_front_rect(list, theme, &view, ongoing_count, ease(self.expand_t));
+            let (cx, cy) = (cx as f32, cy as f32);
 
-            if first.payload.actions.is_empty() {
+            if view.actions.is_empty() {
                 // No actions: a click anywhere on the card dismisses it.
-                if cx >= x as f64 && cx <= (x + w) as f64 && cy >= y as f64 && cy <= (y + h) as f64
-                {
+                if rect.contains(cx, cy) {
                     ClickHit::Dismiss(id)
                 } else {
                     ClickHit::None
                 }
-            } else if card::dismiss_button_rect(first, x, y, w).is_some_and(|r| r.contains(cx, cy))
-            {
+            } else if card::close_rect(theme, &view, rect).is_some_and(|r| r.contains(cx, cy)) {
                 // Cards with actions dismiss only via their X button…
                 ClickHit::Dismiss(id)
-            } else if let Some((idx, _)) = card::action_button_rects(list, first, x, y, h)
-                .into_iter()
-                .find(|(_, r)| r.contains(cx, cy))
+            } else if let Some(idx) = card::action_rects(list, theme, &view, rect)
+                .iter()
+                .position(|r| r.contains(cx, cy))
             {
                 // …or fire an action button. A body click does nothing.
                 ClickHit::Action(id, idx)
@@ -879,19 +887,12 @@ impl App {
         center.ensure_icons(&self.store, ui);
         center.prune_icons(&self.store, ui);
 
-        let font = ui.font.clone();
+        let theme = ui.theme.clone();
         list.clear();
-        center.build(list, &font, &self.store, dt);
+        center.build(list, &theme, &self.store, dt);
 
         let scale = center.window.scale_factor() as f32;
-        ui::render_surface(
-            ui,
-            gpu,
-            &center.surface,
-            scale,
-            wgpu::Color::TRANSPARENT,
-            list,
-        );
+        ui::render_surface(ui, gpu, &center.surface, scale, [0.0; 4], list);
 
         // Check if fully closed
         if center.is_fully_closed() {
@@ -1357,9 +1358,9 @@ impl App {
         {
             return;
         }
-        // Cheap clone of the shared font handle so the draw loop doesn't borrow
+        // Cheap clone of the shared theme so the draw loop doesn't borrow
         // `self.ui` while `self.popup_layers` is borrowed for measurement.
-        let font = self.ui.as_ref().unwrap().font.clone();
+        let theme = self.ui.as_ref().unwrap().theme.clone();
 
         // Delta time for animations
         let now = Instant::now();
@@ -1367,28 +1368,24 @@ impl App {
         self.last_frame_time = now;
 
         let ongoing_count = self.store.read().unwrap().ongoing_count();
-        let cards_y = card::popup_cards_y(ongoing_count);
-        let (cx, cy) = self.cursor_pos;
+        let cursor = (self.cursor_pos.0 as f32, self.cursor_pos.1 as f32);
+        let (cx, cy) = cursor;
 
         // Hover-expand animation: compute hover, animate expand_t, sync expanded flag
         let topmost_hovered;
         if !self.queue.is_empty() {
             let list = self.popup_layers.as_mut().unwrap().base_mut();
-            let (first_id, message, has_icon) = {
-                let first = &self.queue.visible()[0];
-                (first.id, first.message().to_string(), first.icon.is_some())
-            };
+            let first = &self.queue.visible()[0];
+            let first_id = first.id;
+            let view = card::CardView::popup(first);
 
-            // Smoothstep easing for expand animation
-            let eased_t = self.expand_t * self.expand_t * (3.0 - 2.0 * self.expand_t);
-            let h = card::card_height(list, &message, has_icon, eased_t);
-            topmost_hovered = cx >= card::PADDING as f64
-                && cx <= (card::PADDING + card::CARD_W) as f64
-                && cy >= cards_y as f64
-                && cy <= (cards_y + h) as f64;
+            // The whole card, action row included, counts as hovered.
+            let rect =
+                card::popup_front_rect(list, &theme, &view, ongoing_count, ease(self.expand_t));
+            topmost_hovered = rect.contains(cx, cy);
 
             // Animate expand_t towards target
-            let overflows = card::message_overflows(list, &message, has_icon);
+            let overflows = card::message_overflows(list, &theme, &view, rect.width);
             let expand_target = if topmost_hovered && overflows {
                 1.0
             } else {
@@ -1403,27 +1400,18 @@ impl App {
                 self.needs_redraw = true;
             }
 
-            // Hover state for the topmost card's action + dismiss (X) buttons,
-            // so draw_card can highlight whichever the cursor is over.
-            let mut hovered_action = None;
-            let mut dismiss_hovered = false;
-            {
-                let first = &self.queue.visible()[0];
-                if !first.payload.actions.is_empty() {
-                    let card_h = card::card_height_for(list, first, eased_t);
-                    if card::dismiss_button_rect(first, card::PADDING, cards_y, card::CARD_W)
-                        .is_some_and(|r| r.contains(cx, cy))
-                    {
-                        dismiss_hovered = true;
-                    } else if let Some((idx, _)) =
-                        card::action_button_rects(list, first, card::PADDING, cards_y, card_h)
-                            .into_iter()
-                            .find(|(_, r)| r.contains(cx, cy))
-                    {
-                        hovered_action = Some(idx);
-                    }
-                }
-            }
+            // Track which of the topmost card's controls is under the cursor.
+            // The widgets read hover from the cursor themselves; this only
+            // decides whether a cursor move needs a redraw.
+            let dismiss_hovered =
+                card::close_rect(&theme, &view, rect).is_some_and(|r| r.contains(cx, cy));
+            let hovered_action = if dismiss_hovered {
+                None
+            } else {
+                card::action_rects(list, &theme, &view, rect)
+                    .iter()
+                    .position(|r| r.contains(cx, cy))
+            };
             if self.hovered_action != hovered_action || self.dismiss_hovered != dismiss_hovered {
                 self.needs_redraw = true;
             }
@@ -1481,9 +1469,7 @@ impl App {
         }
 
         // Eased expand_t for rendering
-        let eased_expand = self.expand_t * self.expand_t * (3.0 - 2.0 * self.expand_t);
-        let hovered_action = self.hovered_action;
-        let dismiss_hovered = self.dismiss_hovered;
+        let eased_expand = ease(self.expand_t);
 
         // Dismiss animation progress (0.0 = just dismissed, 1.0 = settled)
         const DISMISS_DURATION: f32 = 0.2; // seconds
@@ -1508,14 +1494,13 @@ impl App {
         let layers = self.popup_layers.as_mut().unwrap();
         let target_h = card::build_popup_frame(
             layers,
-            &font,
+            &theme,
             self.queue.visible(),
             ongoing_count,
             topmost_hovered,
             eased_expand,
             anim_t,
-            hovered_action,
-            dismiss_hovered,
+            cursor,
         );
 
         // Resize window to fit content.
@@ -1537,7 +1522,7 @@ impl App {
         let surface = self.popup_surface.as_ref().unwrap();
         let ui = self.ui.as_mut().unwrap();
         let layers = self.popup_layers.as_ref().unwrap();
-        ui::render_surface_layers(ui, gpu, surface, scale, wgpu::Color::TRANSPARENT, layers);
+        ui::render_surface_layers(ui, gpu, surface, scale, [0.0; 4], layers);
     }
 }
 

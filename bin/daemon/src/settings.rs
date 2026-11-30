@@ -4,7 +4,7 @@
 // settings form uses a `LayerStack` so dropdown option lists can float in a
 // popup layer above the scrolled content. It owns its own `UiState` (focus /
 // scroll / dropdown / text-edit state), `InputState` (fed from winit events in
-// `main.rs`), and a compact `Theme`; the GPU renderer + glyph/image atlas are
+// `main.rs`), and the shared Forge `Theme`; the GPU renderer + glyph/image atlas are
 // shared via the app's `UiHost`.
 
 use std::collections::HashMap;
@@ -547,7 +547,7 @@ impl SettingsWindow {
             ui_state,
             layers: LayerStack::with_font_system(host.font_system.clone()),
             input: InputState::default(),
-            theme: crate::ui::settings_theme(host.font.clone()),
+            theme: (*host.theme).clone(),
             drag: DragTracker::new(),
             clicks: ClickTracker::new(),
             start: Instant::now(),
@@ -776,20 +776,15 @@ impl SettingsWindow {
         {
             apply_dropdown(state, id, idx);
         }
-        ui_state.end_frame();
+        ui_state.end_frame(layers.layers());
 
         *render_stats = crate::ui::render_surface_layers(
             host,
             gpu,
             &self.surface,
             scale,
-            wgpu::Color {
-                r: 0.12,
-                g: 0.12,
-                b: 0.14,
-                a: 1.0,
-            },
-            &self.layers,
+            theme.background,
+            layers,
         );
 
         self.input.end_frame();
@@ -1724,17 +1719,14 @@ fn apply_autostart_from_state(state: &SettingsState) {
 mod tests {
     use super::*;
     use wgpu_gameui::debug::LintConfig;
-    use wgpu_gameui::{DebugReport, HeadlessGpu, load_font_bytes, shared_font_system, write_png};
+    use wgpu_gameui::{DebugReport, HeadlessGpu, shared_font_system, write_png};
 
     const TEST_W: f32 = 700.0;
     const TEST_H: f32 = 700.0;
 
     fn build_test_layers(config: &Config, width: f32, height: f32) -> (LayerStack, SettingsState) {
-        let font_system = shared_font_system();
-        let font = load_font_bytes(&font_system, include_bytes!("../fonts/Hack-Regular.ttf"))
-            .expect("embedded test font must load");
-        let theme = crate::ui::settings_theme(font);
-        let mut layers = LayerStack::with_font_system(font_system);
+        let theme = crate::ui::theme();
+        let mut layers = LayerStack::with_font_system(shared_font_system());
         let mut ui_state = UiState::new();
         let mut input = InputState::default();
         let mut state = SettingsState::from_config(config, &HashMap::new());
@@ -1768,7 +1760,7 @@ mod tests {
             &StyleResolver::new(&theme),
             &input,
         );
-        ui_state.end_frame();
+        ui_state.end_frame(layers.layers());
         (layers, state)
     }
 
@@ -1894,12 +1886,7 @@ mod tests {
         let pixels = gpu.capture_layers(
             &layers,
             (TEST_W as u32, TEST_H as u32),
-            wgpu::Color {
-                r: 0.12,
-                g: 0.12,
-                b: 0.14,
-                a: 1.0,
-            },
+            wgpu_gameui::Srgb::new(crate::ui::theme().background),
         );
         write_png(
             output.join("frame.png"),

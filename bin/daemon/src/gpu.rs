@@ -57,12 +57,8 @@ impl GpuContext {
             .await?;
 
         let surface_caps = surface.get_capabilities(&adapter);
-        let surface_format = surface_caps
-            .formats
-            .iter()
-            .find(|f| f.is_srgb())
-            .copied()
-            .unwrap_or(surface_caps.formats[0]);
+        let surface_format = pick_format(&surface_caps);
+        tracing::info!("Surface format: {:?}", surface_format);
 
         // Prefer Mailbox (uncapped) with Fifo (vsync) fallback
         let present_mode = if surface_caps
@@ -165,6 +161,20 @@ impl WindowSurface {
             self.surface.configure(&ctx.device, &self.config);
         }
     }
+}
+
+/// Pick the surface format. gameui works in sRGB-encoded colour and blends
+/// like a browser, so it draws straight into a plain `*Unorm` target; given an
+/// `*Srgb` one it has to draw off-screen and copy the result over. Prefer the
+/// plain formats, and only fall back to whatever the adapter offers first.
+fn pick_format(caps: &wgpu::SurfaceCapabilities) -> wgpu::TextureFormat {
+    [
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Rgba8Unorm,
+    ]
+    .into_iter()
+    .find(|f| caps.formats.contains(f))
+    .unwrap_or(caps.formats[0])
 }
 
 /// Pick the best alpha mode for transparency, preferring premultiplied compositing.

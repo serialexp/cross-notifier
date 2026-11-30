@@ -1,264 +1,471 @@
-// Notification card rendering (wgpu-gameui DrawList).
-// Draws a single notification card with status bar, icon, title, message, and source text.
+// Notification card rendering (wgpu-gameui DrawList), in the Forge style.
+//
+// One card painter serves both the popup toasts and the notification center:
+// Forge's toast chrome (panel surface, hairline border, top highlight, drop
+// shadow), a severity pip, an optional icon, a title over a wrapped body, a
+// mono metadata line, and an optional row of real gameui `Button`s. Layout and
+// hit-testing share the same geometry functions so the two cannot drift.
 
-use wgpu_gameui::layout::Rect as GRect;
-use wgpu_gameui::{DrawList, FontHandle, LayerStack, TextBlock, WrapMode};
+use wgpu_gameui::layout::Rect;
+use wgpu_gameui::{
+    Background, BoxShadow, Button, DrawContext, DrawList, FocusState, IconKey, Ink, InputState,
+    LayerStack, PhosphorIcon, QuadStyle, Severity, StructuralLine, StyleKey, StyleResolver,
+    SurfacePainter, TextBlock, TextSize, Theme, Tone, WrapMode,
+};
 
-use crate::icon;
 use crate::notification::{ActionState, Notification};
 
+/// Width of a popup card.
 pub const CARD_W: f32 = 300.0;
-pub const PADDING: f32 = 10.0;
-pub const ICON_SIZE: f32 = icon::ICON_SIZE as f32;
-const ICON_GAP: f32 = 8.0;
-pub const STATUS_BAR_W: f32 = 3.0;
-pub const SECTION_GAP: f32 = 4.0;
+/// Transparent margin around the popup cards, so their drop shadow has room
+/// inside the window.
+pub const MARGIN: f32 = 16.0;
+/// Popup window width: the card plus its margin on both sides.
+pub const POPUP_W: f32 = CARD_W + MARGIN * 2.0;
 pub const MAX_VISIBLE: usize = 4;
 pub const STACK_PEEK: f32 = 20.0;
 const STACK_SHRINK: f32 = 0.02; // each stacked card shrinks by 2%
-const OVERFLOW_INDICATOR_GAP: f32 = 6.0;
-const OVERFLOW_INDICATOR_BOTTOM_PAD: f32 = 4.0;
-const ONGOING_INDICATOR_GAP: f32 = 6.0;
-const ONGOING_INDICATOR_PAD: f32 = 6.0;
 
-/// UI text size and derived line box height. gameui derives a TextBlock's line
-/// height as `font_size * 1.25`, so `LINE_H` matches what `measure_text` reports.
-pub const FONT_SIZE: f32 = 14.0;
-pub const LINE_H: f32 = FONT_SIZE * 1.25;
+/// Padding inside a card (Forge toast: `9px 10px`).
+const PAD_X: f32 = 10.0;
+const PAD_Y: f32 = 9.0;
+/// The severity pip's width.
+const PIP_W: f32 = 3.0;
+/// Space between the pip, the icon, the text and the close key.
+const GAP: f32 = 9.0;
+/// Space between the title and the body.
+const LINE_GAP: f32 = 2.0;
+/// Space above the metadata line.
+const META_GAP: f32 = 4.0;
+/// The body's line height, as a multiple of its size (Forge toast).
+const BODY_LEADING: f32 = 1.45;
+/// Body lines shown while a card is collapsed.
+const COLLAPSED_LINES: f32 = 2.0;
+/// Side of the drawn notification icon.
+pub const ICON_DRAW: f32 = 40.0;
+/// Space above the action row, and between action buttons.
+const ACTION_GAP_Y: f32 = 8.0;
+const ACTION_GAP_X: f32 = 6.0;
 
-pub const TEXT_COLOR: [f32; 4] = [0.95, 0.95, 0.95, 1.0];
-const MUTED_COLOR: [f32; 4] = [0.5, 0.5, 0.5, 1.0];
-// Popup cards overlap by design. Keep every card opaque so text and status bars
-// from cards behind it cannot bleed through the foreground card.
-const CARD_BG: [f32; 4] = [0.15, 0.15, 0.18, 1.0];
-const CARD_BG_HOVER: [f32; 4] = [0.22, 0.22, 0.26, 1.0];
-const CARD_BG_STACKED: [f32; 4] = [0.15, 0.15, 0.18, 1.0];
+/// The popup's drop shadow. Forge's toast shadow (30px blur, 12px drop) needs
+/// ~60px of empty window around every card; this keeps its colour but tightens
+/// it to fit inside [`MARGIN`].
+const SHADOW_BLUR: f32 = 8.0;
+const SHADOW_Y: f32 = 3.0;
 
-// Action-button + dismiss-button styling. Shared with the notification center
-// (`center.rs` re-exports these) so both renderers stay visually identical.
-pub const ACTION_BTN_H: f32 = 24.0;
-pub const ACTION_BTN_GAP: f32 = 6.0;
-pub const ACTION_BTN_PAD_X: f32 = 10.0;
-pub const ACTION_BTN_BG: [f32; 4] = [0.25, 0.25, 0.28, 1.0];
-pub const ACTION_BTN_HOVER: [f32; 4] = [0.35, 0.35, 0.38, 1.0];
-const ACTION_BTN_LOADING: [f32; 4] = [0.18, 0.18, 0.20, 1.0];
-/// Failed action: muted red so the failure is visibly distinct. The button
-/// stays clickable, so this doubles as a retry affordance and brightens on
-/// hover like the idle state.
-pub const ACTION_BTN_ERROR: [f32; 4] = [0.45, 0.18, 0.18, 1.0];
-pub const ACTION_BTN_ERROR_HOVER: [f32; 4] = [0.55, 0.24, 0.24, 1.0];
-/// Size (square) of the X dismiss button shown on cards that have actions.
-const DISMISS_BTN_SIZE: f32 = 18.0;
-const DISMISS_BTN_HOVER: [f32; 4] = [0.5, 0.3, 0.3, 1.0];
-/// Corner radius for card backgrounds and action buttons.
-const CARD_RADIUS: f32 = 6.0;
-pub const BTN_RADIUS: f32 = 4.0;
+/// Gap between the ongoing / overflow indicators and the cards.
+const INDICATOR_GAP: f32 = 6.0;
+/// Height and horizontal padding of the indicator chips.
+const INDICATOR_H: f32 = 22.0;
+const INDICATOR_PAD_X: f32 = 12.0;
 
-/// Axis-aligned rectangle in logical pixels, used for hit-testing popup
-/// buttons. Kept here so draw and hit-test share one geometry source.
-#[derive(Debug, Clone, Copy)]
-pub struct Rect {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-}
-
-impl Rect {
-    pub fn contains(&self, px: f64, py: f64) -> bool {
-        let (px, py) = (px as f32, py as f32);
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
-
-pub fn status_color(status: &str) -> [f32; 4] {
+/// Map a notification's `status` string onto Forge's severity tones.
+pub fn severity(status: &str) -> Severity {
     match status {
-        "success" => [0.2, 0.8, 0.3, 1.0],
-        "warning" => [1.0, 0.8, 0.0, 1.0],
-        "error" => [0.9, 0.2, 0.2, 1.0],
-        _ => [0.3, 0.5, 0.9, 1.0], // info (default)
+        "success" => Severity::Success,
+        "warning" => Severity::Warning,
+        "error" => Severity::Error,
+        _ => Severity::Info,
     }
 }
 
-/// Convert a linear [f32;4] color (0..1) to the 8-bit RGBA a `TextBlock` wants.
-pub fn text_rgba(c: [f32; 4]) -> [u8; 4] {
-    [
-        (c[0] * 255.0).round().clamp(0.0, 255.0) as u8,
-        (c[1] * 255.0).round().clamp(0.0, 255.0) as u8,
-        (c[2] * 255.0).round().clamp(0.0, 255.0) as u8,
-        (c[3] * 255.0).round().clamp(0.0, 255.0) as u8,
-    ]
+/// One action button on a card.
+#[derive(Debug, Clone)]
+pub struct CardAction<'a> {
+    pub label: &'a str,
+    /// The action's tracked state; `None` means idle.
+    pub state: Option<ActionState>,
 }
 
-/// A single-line, ellipsized text block in the UI font at the standard size.
-pub fn line_block(
-    font: &FontHandle,
-    text: &str,
-    x: f32,
-    y: f32,
-    max_w: f32,
-    color: [f32; 4],
-) -> TextBlock {
-    let c = text_rgba(color);
-    TextBlock::new(text, x, y)
-        .with_size(FONT_SIZE)
-        .with_max_width(max_w)
-        .with_rgba(c[0], c[1], c[2], c[3])
+/// Everything a card shows, independent of where it comes from (a live popup
+/// [`Notification`] or a stored center entry).
+#[derive(Debug, Clone)]
+pub struct CardView<'a> {
+    pub title: &'a str,
+    pub message: &'a str,
+    /// Muted metadata line under the body (source, server, time).
+    pub meta: String,
+    pub severity: Severity,
+    /// Atlas key of the card's icon (registered in `UiHost`), if any.
+    pub icon_key: Option<String>,
+    pub actions: Vec<CardAction<'a>>,
+    /// Whether the card shows a close (×) key in its top-right corner.
+    pub closable: bool,
+}
+
+impl<'a> CardView<'a> {
+    /// The card for a popup notification. Cards with actions get a close key
+    /// (a body click does nothing on them); action-less cards dismiss on any
+    /// click, so they need none.
+    pub fn popup(notification: &'a Notification) -> Self {
+        let meta = if notification.source().is_empty() {
+            notification.server_label.clone()
+        } else {
+            format!("{} · {}", notification.source(), notification.server_label)
+        };
+        let actions: Vec<_> = notification
+            .payload
+            .actions
+            .iter()
+            .enumerate()
+            .map(|(i, action)| CardAction {
+                label: &action.label,
+                state: notification.action_states.get(i).copied(),
+            })
+            .collect();
+        Self {
+            title: notification.title(),
+            message: notification.message(),
+            meta,
+            severity: severity(notification.status()),
+            icon_key: notification
+                .icon
+                .is_some()
+                .then(|| format!("popup-{}", notification.id)),
+            closable: !actions.is_empty(),
+            actions,
+        }
+    }
+}
+
+/// How to paint one card.
+#[derive(Debug, Clone, Copy)]
+pub struct CardPaint {
+    /// The card's border box.
+    pub rect: Rect,
+    /// Body reveal: 0.0 = collapsed to two lines, 1.0 = every line.
+    pub expand_t: f32,
+    /// Lift the surface, as a hovered row does.
+    pub hovered: bool,
+    /// Cursor position for the action buttons and close key, or `None` to
+    /// leave those out (stacked popup cards behind the front one).
+    pub controls: Option<(f32, f32)>,
+    /// Cast the popup drop shadow.
+    pub shadow: bool,
+}
+
+/// Card geometry derived from its content and width.
+struct Layout {
+    content_x: f32,
+    text_x: f32,
+    text_w: f32,
+    title_h: f32,
+    body_line_h: f32,
+    body_full_h: f32,
+    body_lines: f32,
+    meta_h: f32,
+    has_body: bool,
+    has_icon: bool,
+}
+
+impl Layout {
+    fn new(list: &mut DrawList, s: &StyleResolver, view: &CardView, x: f32, w: f32) -> Self {
+        let content_x = x + PAD_X + PIP_W + GAP;
+        let has_icon = view.icon_key.is_some();
+        let icon_space = if has_icon { ICON_DRAW + GAP } else { 0.0 };
+        let close_space = if view.closable {
+            GAP + close_key().outer_size(s)[0]
+        } else {
+            0.0
+        };
+        let text_x = content_x + icon_space;
+        let text_w = (x + w - PAD_X - close_space - text_x).max(1.0);
+
+        let title_h = list
+            .measure_block(&title_block(s, view.title, 0.0, 0.0, text_w))
+            .1;
+        let has_body = !view.message.trim().is_empty();
+        let body_line_h = s.text_size(TextSize::Row) * BODY_LEADING;
+        let body_full_h = if has_body {
+            list.measure_block(&body_block(s, view.message, 0.0, 0.0, text_w))
+                .1
+        } else {
+            0.0
+        };
+        let body_lines = (body_full_h / body_line_h).round().max(1.0);
+        let meta_h = list
+            .measure_block(&meta_block(s, &view.meta, 0.0, 0.0, text_w))
+            .1;
+        Self {
+            content_x,
+            text_x,
+            text_w,
+            title_h,
+            body_line_h,
+            body_full_h,
+            body_lines,
+            meta_h,
+            has_body,
+            has_icon,
+        }
+    }
+
+    fn overflows(&self) -> bool {
+        self.has_body && self.body_lines > COLLAPSED_LINES
+    }
+
+    /// Visible body height at reveal `expand_t`.
+    fn body_h(&self, expand_t: f32) -> f32 {
+        if !self.has_body {
+            return 0.0;
+        }
+        let collapsed = self.body_lines.min(COLLAPSED_LINES);
+        let lines = collapsed + (self.body_lines - collapsed) * expand_t.clamp(0.0, 1.0);
+        (lines * self.body_line_h).min(self.body_full_h)
+    }
+
+    fn text_h(&self, expand_t: f32) -> f32 {
+        let body = if self.has_body {
+            LINE_GAP + self.body_h(expand_t)
+        } else {
+            0.0
+        };
+        self.title_h + body + META_GAP + self.meta_h
+    }
+
+    /// Height of the pip/icon/text block.
+    fn content_h(&self, expand_t: f32) -> f32 {
+        let icon_h = if self.has_icon { ICON_DRAW } else { 0.0 };
+        self.text_h(expand_t).max(icon_h)
+    }
+}
+
+fn title_block(s: &StyleResolver, text: &str, x: f32, y: f32, w: f32) -> TextBlock {
+    s.sans_block(text, x, y, TextSize::Menu, Ink::Emph)
+        .with_max_width(w)
         .with_ellipsis()
-        .with_font(font.clone())
 }
 
-/// Measured width of `text` in the default font (single line, unconstrained).
-pub fn measure_w(list: &mut DrawList, text: &str) -> f32 {
-    list.measure_text(text, FONT_SIZE, None).0
+fn body_block(s: &StyleResolver, text: &str, x: f32, y: f32, w: f32) -> TextBlock {
+    let size = s.text_size(TextSize::Row);
+    s.sans_block(text, x, y, TextSize::Row, Ink::Glyph)
+        .with_line_height(size * BODY_LEADING)
+        .with_max_width(w)
+        .with_wrap(WrapMode::WordOrGlyph)
 }
 
-/// Draw a single action button — background (resolved from `state` + `hovered`)
-/// plus its ellipsized label. Shared by the popup toast and the notification
-/// center so the two surfaces can't drift in appearance or in the state→colour
-/// mapping. `state` is the action's tracked [`ActionState`]; `None` means no
-/// state is tracked (rendered as idle).
-#[allow(clippy::too_many_arguments)]
-pub fn draw_action_button(
-    list: &mut DrawList,
-    font: &FontHandle,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    label: &str,
-    state: Option<ActionState>,
-    hovered: bool,
-) {
-    let bg = match state {
-        Some(ActionState::Loading) => ACTION_BTN_LOADING,
-        Some(ActionState::Error) if hovered => ACTION_BTN_ERROR_HOVER,
-        Some(ActionState::Error) => ACTION_BTN_ERROR,
-        _ if hovered => ACTION_BTN_HOVER,
-        _ => ACTION_BTN_BG,
+fn meta_block(s: &StyleResolver, text: &str, x: f32, y: f32, w: f32) -> TextBlock {
+    s.mono_block(text, x, y, TextSize::Meta, Ink::Muted)
+        .with_max_width(w)
+        .with_ellipsis()
+}
+
+fn close_key() -> IconKey {
+    IconKey::new(PhosphorIcon::X, IconKey::HEADER).tone(Tone::Ghost)
+}
+
+fn action_button(action: &CardAction) -> Button {
+    let button = Button::new(action.label);
+    match action.state {
+        Some(ActionState::Loading) => button.enabled(false),
+        // A failed action stays clickable (a retry), in the danger tone.
+        Some(ActionState::Error) => button.tone(Tone::Danger),
+        _ => button,
+    }
+}
+
+/// The card surface: Forge's toast chrome with an opaque fill. Popup cards
+/// overlap by design, so text from a card behind must not show through.
+fn card_surface(theme: &Theme, hovered: bool) -> QuadStyle {
+    let mut surface = theme.chrome.toast.surface;
+    let base = [theme.panel[0], theme.panel[1], theme.panel[2], 1.0];
+    let fill = if hovered {
+        let lift = theme.row_hover;
+        let a = lift[3];
+        [
+            base[0] * (1.0 - a) + lift[0] * a,
+            base[1] * (1.0 - a) + lift[1] * a,
+            base[2] * (1.0 - a) + lift[2] * a,
+            1.0,
+        ]
+    } else {
+        base
     };
-    list.rounded_rect(GRect::new(x, y, w, h), BTN_RADIUS, bg);
-    list.text(line_block(
-        font,
-        label,
-        x + ACTION_BTN_PAD_X,
-        y + (h - LINE_H) * 0.5,
-        w - ACTION_BTN_PAD_X,
-        TEXT_COLOR,
-    ));
+    surface.background = Background::Solid(fill);
+    surface
 }
 
-/// Number of wrapped lines `text` occupies at `max_w`. Empty/whitespace = 0.
-fn wrapped_line_count(list: &mut DrawList, text: &str, max_w: f32) -> usize {
-    if text.trim().is_empty() {
-        return 0;
-    }
-    let (_, h) = list.measure_text(text, FONT_SIZE, Some(max_w));
-    (h / LINE_H).round().max(1.0) as usize
+/// The popup drop shadow (see [`SHADOW_BLUR`]).
+fn popup_shadow(theme: &Theme) -> BoxShadow {
+    let mut shadow = theme.chrome.toast.shadow;
+    shadow.blur = SHADOW_BLUR;
+    shadow.offset = [0.0, SHADOW_Y];
+    shadow
 }
 
-/// Width available for text given whether an icon is present.
-fn text_max_width(has_icon: bool) -> f32 {
-    let icon_space = if has_icon { ICON_SIZE + ICON_GAP } else { 0.0 };
-    CARD_W - PADDING * 2.0 - STATUS_BAR_W - icon_space
-}
-
-/// Returns true if the message wraps to more than 2 lines (needs an expand button).
-pub fn message_overflows(list: &mut DrawList, message: &str, has_icon: bool) -> bool {
-    wrapped_line_count(list, message, text_max_width(has_icon)) > 2
-}
-
-/// Calculate card height based on content.
-/// `expand_t` is 0.0 (collapsed, max 2 lines) to 1.0 (expanded, all lines).
-pub fn card_height(list: &mut DrawList, message: &str, has_icon: bool, expand_t: f32) -> f32 {
-    let max_text_w = text_max_width(has_icon);
-    let title_h = LINE_H; // 1 line
-    let total_lines = wrapped_line_count(list, message, max_text_w);
-
-    let collapsed_lines = total_lines.min(2) as f32;
-    let expanded_lines = total_lines as f32;
-    let msg_lines = collapsed_lines + (expanded_lines - collapsed_lines) * expand_t;
-    let msg_h = msg_lines * LINE_H;
-    let source_h = LINE_H;
-
-    let text_h = PADDING + title_h + SECTION_GAP + msg_h + SECTION_GAP + source_h + PADDING;
-
-    // Card must be at least tall enough for icon + padding
-    if has_icon {
-        text_h.max(PADDING + ICON_SIZE + PADDING)
-    } else {
-        text_h
-    }
-}
-
-/// Extra height reserved for the action-button row (buttons + gap above them).
-fn action_row_extra(has_actions: bool) -> f32 {
-    if has_actions {
-        ACTION_BTN_H + SECTION_GAP
-    } else {
-        0.0
-    }
-}
-
-/// Full card height for a notification, including the action-button row when it
-/// has actions. Popup callers use this instead of the bare `card_height` so
-/// window sizing and hit-testing account for the buttons.
-pub fn card_height_for(list: &mut DrawList, notification: &Notification, expand_t: f32) -> f32 {
-    let has_icon = notification.icon.is_some();
-    let base = card_height(list, notification.message(), has_icon, expand_t);
-    base + action_row_extra(!notification.payload.actions.is_empty())
-}
-
-/// Hit-rectangles for a card's action buttons, paired with their action index.
-/// `(x, y)` is the card's top-left and `card_h` its full height (from
-/// `card_height_for`). Shared by draw and click handling to prevent drift.
-pub fn action_button_rects(
+/// Paint a surface with no shadow (indicator chips, the center's cards when
+/// they sit on the panel).
+fn paint_surface(
     list: &mut DrawList,
-    notification: &Notification,
-    x: f32,
-    y: f32,
-    card_h: f32,
-) -> Vec<(usize, Rect)> {
-    let mut rects = Vec::new();
-    if notification.payload.actions.is_empty() {
-        return rects;
-    }
-    let actions_y = y + card_h - PADDING - ACTION_BTN_H;
-    let mut ax = x + STATUS_BAR_W + PADDING;
-    for (i, action) in notification.payload.actions.iter().enumerate() {
-        let btn_w = measure_w(list, &action.label) + ACTION_BTN_PAD_X * 2.0;
-        rects.push((
-            i,
-            Rect {
-                x: ax,
-                y: actions_y,
-                w: btn_w,
-                h: ACTION_BTN_H,
-            },
-        ));
-        ax += btn_w + ACTION_BTN_GAP;
-    }
-    rects
+    rect: Rect,
+    surface: QuadStyle,
+    shadows: &[BoxShadow],
+    theme: &Theme,
+    content: impl FnOnce(&mut DrawList),
+) {
+    let padding_box = rect.inset(surface.border_widths.left);
+    // Forge's toast chrome pads its line slots with zero-thickness
+    // placeholders, which the draw list would record as dropped primitives.
+    let lines: Vec<StructuralLine> = theme
+        .chrome
+        .toast
+        .lines
+        .iter()
+        .copied()
+        .filter(|line| line.style.thickness > 0.0)
+        .collect();
+    let mut painter = SurfacePainter::new(
+        list,
+        rect,
+        padding_box,
+        surface.corner_radii,
+        surface,
+        shadows,
+        &lines,
+    );
+    painter.paint_pre_content();
+    content(painter.draw_list());
+    painter.paint_post_content();
 }
 
-/// Hit-rectangle for the X dismiss button (top-right), or `None` when the card
-/// has no actions (action-less cards dismiss on any body click instead).
-pub fn dismiss_button_rect(
-    notification: &Notification,
-    x: f32,
-    y: f32,
-    card_w: f32,
-) -> Option<Rect> {
-    if notification.payload.actions.is_empty() {
+/// Full card height for `view` at width `w` and reveal `expand_t`.
+pub fn card_height(
+    list: &mut DrawList,
+    theme: &Theme,
+    view: &CardView,
+    w: f32,
+    expand_t: f32,
+) -> f32 {
+    let s = StyleResolver::new(theme);
+    let layout = Layout::new(list, &s, view, 0.0, w);
+    PAD_Y * 2.0 + layout.content_h(expand_t) + action_row_h(&s, view)
+}
+
+fn action_row_h(s: &StyleResolver, view: &CardView) -> f32 {
+    if view.actions.is_empty() {
+        0.0
+    } else {
+        ACTION_GAP_Y + s.scalar(StyleKey::ButtonHeight)
+    }
+}
+
+/// Whether the body is longer than the collapsed two lines (so hovering the
+/// card should expand it).
+pub fn message_overflows(list: &mut DrawList, theme: &Theme, view: &CardView, w: f32) -> bool {
+    let s = StyleResolver::new(theme);
+    Layout::new(list, &s, view, 0.0, w).overflows()
+}
+
+/// Rects of the card's action buttons, in action order, for a card drawn at
+/// `rect`. Shared by drawing and click handling.
+pub fn action_rects(list: &mut DrawList, theme: &Theme, view: &CardView, rect: Rect) -> Vec<Rect> {
+    let s = StyleResolver::new(theme);
+    let button_h = s.scalar(StyleKey::ButtonHeight);
+    let y = rect.bottom() - PAD_Y - button_h;
+    let mut x = rect.x + PAD_X + PIP_W + GAP;
+    view.actions
+        .iter()
+        .map(|action| {
+            let w = action_button(action).intrinsic_size(list, &s).0;
+            let r = Rect::new(x, y, w, button_h);
+            x += w + ACTION_GAP_X;
+            r
+        })
+        .collect()
+}
+
+/// Rect of the close key on a card drawn at `rect`, or `None` when the card
+/// has none.
+pub fn close_rect(theme: &Theme, view: &CardView, rect: Rect) -> Option<Rect> {
+    if !view.closable {
         return None;
     }
-    let pad = PADDING * 0.5;
-    Some(Rect {
-        x: x + card_w - DISMISS_BTN_SIZE - pad,
-        y: y + pad,
-        w: DISMISS_BTN_SIZE,
-        h: DISMISS_BTN_SIZE,
-    })
+    let s = StyleResolver::new(theme);
+    let [w, h] = close_key().outer_size(&s);
+    Some(Rect::new(rect.right() - PAD_X - w, rect.y + PAD_Y, w, h))
+}
+
+/// Draw one card.
+pub fn draw_card(list: &mut DrawList, theme: &Theme, view: &CardView, paint: CardPaint) {
+    let s = StyleResolver::new(theme);
+    let rect = paint.rect;
+    let layout = Layout::new(list, &s, view, rect.x, rect.width);
+    let shadow = popup_shadow(theme);
+    let shadows: &[BoxShadow] = if paint.shadow {
+        std::slice::from_ref(&shadow)
+    } else {
+        &[]
+    };
+
+    paint_surface(
+        list,
+        rect,
+        card_surface(theme, paint.hovered),
+        shadows,
+        theme,
+        |list| {
+            let top = rect.y + PAD_Y;
+            let content_h = layout.content_h(paint.expand_t);
+            // The pip runs beside the content, a pixel below its top.
+            list.quad(
+                rect.x + PAD_X,
+                top + 1.0,
+                PIP_W,
+                (content_h - 1.0).max(1.0),
+                s.color(view.severity.style_key()),
+            );
+
+            if let Some(key) = &view.icon_key {
+                list.icon(key, layout.content_x, top, ICON_DRAW, ICON_DRAW);
+            }
+
+            let mut y = top;
+            list.text(title_block(&s, view.title, layout.text_x, y, layout.text_w));
+            y += layout.title_h;
+
+            if layout.has_body {
+                y += LINE_GAP;
+                // One wrapped block, clipped to the animated reveal height.
+                let body_h = layout.body_h(paint.expand_t);
+                list.push_clip_viewport(Rect::new(layout.text_x, y, layout.text_w, body_h));
+                list.text(body_block(
+                    &s,
+                    view.message,
+                    layout.text_x,
+                    y,
+                    layout.text_w,
+                ));
+                list.pop_clip();
+                y += body_h;
+            }
+
+            y += META_GAP;
+            list.text(meta_block(&s, &view.meta, layout.text_x, y, layout.text_w));
+        },
+    );
+
+    let Some((mouse_x, mouse_y)) = paint.controls else {
+        return;
+    };
+    let actions = action_rects(list, theme, view, rect);
+    let close = close_rect(theme, view, rect);
+    if actions.is_empty() && close.is_none() {
+        return;
+    }
+    let input = InputState {
+        mouse_x,
+        mouse_y,
+        ..Default::default()
+    };
+    let mut focus = FocusState::new();
+    let (screen_w, screen_h) = (rect.right(), rect.bottom());
+    let mut ctx = DrawContext::new(list, &mut focus, theme, &input, screen_w, screen_h);
+    for (action, r) in view.actions.iter().zip(actions) {
+        action_button(action).draw(r, &mut ctx);
+    }
+    if let Some(r) = close {
+        close_key().draw(r, &mut ctx);
+    }
 }
 
 /// Scale factor for a card at the given stack index. Index 0 = topmost = 1.0.
@@ -287,290 +494,148 @@ fn ongoing_indicator_label(count: usize) -> Option<String> {
     })
 }
 
-/// Vertical origin for popup cards after the optional ongoing-center indicator.
+/// Vertical origin for popup cards: the margin, plus the ongoing-center
+/// indicator when there is one.
 pub fn popup_cards_y(ongoing_count: usize) -> f32 {
     if ongoing_count > 0 {
-        LINE_H + ONGOING_INDICATOR_PAD * 2.0 + ONGOING_INDICATOR_GAP
+        MARGIN + INDICATOR_H + INDICATOR_GAP
     } else {
-        0.0
+        MARGIN
     }
+}
+
+/// Where the front popup card sits at reveal `expand_t` (settled, unscaled).
+/// Click handling and hover tracking use this, so they agree with drawing.
+pub fn popup_front_rect(
+    list: &mut DrawList,
+    theme: &Theme,
+    view: &CardView,
+    ongoing_count: usize,
+    expand_t: f32,
+) -> Rect {
+    Rect::new(
+        MARGIN,
+        popup_cards_y(ongoing_count),
+        CARD_W,
+        card_height(list, theme, view, CARD_W, expand_t),
+    )
+}
+
+/// Draw a small centred indicator chip (the ongoing / overflow labels) with
+/// its top at `y`, in its own popup layer.
+fn draw_indicator(layers: &mut LayerStack, theme: &Theme, name: &str, label: &str, y: f32) {
+    let s = StyleResolver::new(theme);
+    let text_w = s.mono_width(layers.base_mut(), label, TextSize::Meta);
+    let w = (text_w + INDICATOR_PAD_X * 2.0).min(CARD_W);
+    let rect = Rect::new(MARGIN + (CARD_W - w) * 0.5, y, w, INDICATOR_H);
+    layers.push_popup(rect);
+    let list = layers.current_mut();
+    list.push_debug_scope_rect(name, rect);
+    paint_surface(list, rect, card_surface(theme, false), &[], theme, |list| {
+        let block = s.mono_block(label, 0.0, 0.0, TextSize::Meta, Ink::Body2);
+        let text_h = list.measure_block(&block).1;
+        list.text(s.mono_block(
+            label,
+            rect.x + INDICATOR_PAD_X,
+            y + (INDICATOR_H - text_h) * 0.5,
+            TextSize::Meta,
+            Ink::Body2,
+        ));
+    });
+    list.pop_debug_scope();
+    layers.pop_layer();
 }
 
 /// Build a complete popup frame and return its required logical height.
 ///
 /// This is shared by the live window and headless tests so validation and
-/// screenshots exercise exactly the geometry presented to users.
+/// screenshots exercise exactly the geometry presented to users. `cursor` is
+/// the pointer in window coordinates; it drives the front card's button hover.
 #[allow(clippy::too_many_arguments)]
 pub fn build_popup_frame(
     layers: &mut LayerStack,
-    font: &FontHandle,
+    theme: &Theme,
     notifications: &[Notification],
     ongoing_count: usize,
     topmost_hovered: bool,
     topmost_expand_t: f32,
     anim_t: f32,
-    hovered_action: Option<usize>,
-    dismiss_hovered: bool,
+    cursor: (f32, f32),
 ) -> f32 {
     layers.clear();
     let cards_y = popup_cards_y(ongoing_count);
     if let Some(label) = ongoing_indicator_label(ongoing_count) {
-        let label_w = measure_w(layers.base_mut(), &label);
-        let label_x = PADDING + (CARD_W - label_w) * 0.5;
-        let label_y = ONGOING_INDICATOR_PAD;
-        layers.push_popup(GRect::new(
-            PADDING,
-            0.0,
-            CARD_W,
-            cards_y - ONGOING_INDICATOR_GAP,
-        ));
-        let list = layers.current_mut();
-        list.push_debug_scope_rect(
-            "popup.ongoing_indicator",
-            GRect::new(PADDING, 0.0, CARD_W, cards_y - ONGOING_INDICATOR_GAP),
-        );
-        list.text(line_block(
-            font,
-            &label,
-            label_x,
-            label_y,
-            CARD_W,
-            MUTED_COLOR,
-        ));
-        list.pop_debug_scope();
-        layers.pop_layer();
+        draw_indicator(layers, theme, "popup.ongoing_indicator", &label, MARGIN);
     }
 
     let count = notifications.len().min(MAX_VISIBLE);
-    let front_height = notifications.first().map_or(0.0, |notification| {
+    let views: Vec<CardView> = notifications[..count].iter().map(CardView::popup).collect();
+    let front_height = views.first().map_or(0.0, |view| {
         let scale = stack_scale(1) + (stack_scale(0) - stack_scale(1)) * anim_t;
-        card_height_for(layers.base_mut(), notification, topmost_expand_t) * scale
+        card_height(layers.base_mut(), theme, view, CARD_W, topmost_expand_t) * scale
     });
-    let mut height = cards_y + front_height;
+    let mut bottom = if count > 0 {
+        cards_y + front_height
+    } else {
+        cards_y - INDICATOR_GAP
+    };
 
     // A DrawList groups primitives by render pass (all geometry, then all text),
     // so cards that overlap cannot share one list: text from a rear card would be
     // painted after the foreground card's background. Give each card a complete
     // layer so gameui composites background + icon + text before the next card.
-    for reverse_index in 0..count {
-        let index = count - 1 - reverse_index;
+    let shadow = popup_shadow(theme);
+    for index in (0..count).rev() {
         let notification = &notifications[index];
+        let view = &views[index];
+        let is_front = index == 0;
         let animation_index = index as f32 + (1.0 - anim_t);
-        let expand_t = if index == 0 { topmost_expand_t } else { 0.0 };
+        let expand_t = if is_front { topmost_expand_t } else { 0.0 };
         let scale = stack_scale(index + 1) + (stack_scale(index) - stack_scale(index + 1)) * anim_t;
-        let card_h = card_height_for(layers.base_mut(), notification, expand_t) * scale;
+        let card_h = card_height(layers.base_mut(), theme, view, CARD_W, expand_t) * scale;
         let card_w = CARD_W * scale;
-        let card_x = PADDING + (CARD_W - card_w) * 0.5;
+        let card_x = MARGIN + (CARD_W - card_w) * 0.5;
         let y = cards_y + stack_y(front_height, card_h, animation_index);
-        height = height.max(y + card_h);
+        bottom = bottom.max(y + card_h);
 
-        layers.push_popup(GRect::new(card_x, y, card_w, card_h));
+        let rect = Rect::new(card_x, y, card_w, card_h);
+        let ink = rect.union(shadow.ink_rect(rect));
+        layers.push_popup(ink);
         let list = layers.current_mut();
-        let icon_key = notification
-            .icon
-            .is_some()
-            .then(|| format!("popup-{}", notification.id));
-        list.push_debug_scope_rect(
-            format!("popup.card.{}", notification.id),
-            GRect::new(card_x, y, card_w, card_h),
-        );
+        list.push_debug_scope_rect(format!("popup.card.{}", notification.id), ink);
         draw_card(
             list,
-            font,
-            PADDING,
-            y,
-            CARD_W,
-            notification,
-            icon_key.as_deref(),
-            index,
-            anim_t,
-            index == 0 && topmost_hovered,
-            expand_t,
-            if index == 0 { hovered_action } else { None },
-            index == 0 && dismiss_hovered,
+            theme,
+            view,
+            CardPaint {
+                rect,
+                expand_t,
+                hovered: is_front && topmost_hovered,
+                controls: is_front.then_some(cursor),
+                shadow: true,
+            },
         );
         list.pop_debug_scope();
         layers.pop_layer();
     }
 
     if let Some(label) = overflow_indicator_label(notifications.len()) {
-        let label_w = measure_w(layers.base_mut(), &label);
-        let label_x = PADDING + (CARD_W - label_w) * 0.5;
-        let label_y = height + OVERFLOW_INDICATOR_GAP;
-        let indicator_h = LINE_H + OVERFLOW_INDICATOR_GAP + OVERFLOW_INDICATOR_BOTTOM_PAD;
-
-        layers.push_popup(GRect::new(PADDING, label_y, CARD_W, LINE_H));
-        let list = layers.current_mut();
-        list.push_debug_scope_rect(
-            "popup.overflow_indicator",
-            GRect::new(PADDING, label_y, CARD_W, LINE_H),
-        );
-        list.text(line_block(
-            font,
-            &label,
-            label_x,
-            label_y,
-            CARD_W,
-            MUTED_COLOR,
-        ));
-        list.pop_debug_scope();
-        layers.pop_layer();
-        height += indicator_h;
+        let y = bottom + INDICATOR_GAP;
+        draw_indicator(layers, theme, "popup.overflow_indicator", &label, y);
+        bottom = y + INDICATOR_H;
     }
 
-    height
-}
-
-/// Draw a notification card and its text into `list`. Returns the scaled card height.
-/// `stack_index` is 0 for topmost, 1+ for stacked cards behind it.
-/// `icon_key` is the atlas key of the card's icon (registered in `UiHost`), or `None`.
-/// `anim_t` is the dismiss animation progress (0.0 = just dismissed, 1.0 = settled).
-/// `expand_t` is the hover-expand animation progress (0.0 = collapsed, 1.0 = fully expanded).
-/// `hovered_action` is the index of the action button the cursor is over (topmost card only).
-/// `dismiss_hovered` is true when the cursor is over the X button (topmost card only).
-#[allow(clippy::too_many_arguments)]
-pub fn draw_card(
-    list: &mut DrawList,
-    font: &FontHandle,
-    x: f32,
-    y: f32,
-    card_w: f32,
-    notification: &Notification,
-    icon_key: Option<&str>,
-    stack_index: usize,
-    anim_t: f32,
-    hovered: bool,
-    expand_t: f32,
-    hovered_action: Option<usize>,
-    dismiss_hovered: bool,
-) -> f32 {
-    let is_topmost = stack_index == 0;
-    // Interpolate scale: from old position (index+1) to new (index)
-    let old_scale = stack_scale(stack_index + 1);
-    let new_scale = stack_scale(stack_index);
-    let scale = old_scale + (new_scale - old_scale) * anim_t;
-    let has_icon = icon_key.is_some();
-    let max_text_w = text_max_width(has_icon);
-    let h = card_height_for(list, notification, expand_t) * scale;
-    let w = card_w * scale;
-
-    // Center scaled card horizontally within the full card width
-    let x_offset = x + (card_w - w) * 0.5;
-
-    // Card background — brighten on hover
-    let bg = if hovered {
-        CARD_BG_HOVER
-    } else if is_topmost {
-        CARD_BG
-    } else {
-        CARD_BG_STACKED
-    };
-    list.rounded_rect(GRect::new(x_offset, y, w, h), CARD_RADIUS, bg);
-
-    // Status color bar (left edge). Draw the visible strip directly instead of a
-    // wider rounded underlay masked by background geometry.
-    list.rounded_rect(
-        GRect::new(x_offset, y, STATUS_BAR_W, h),
-        STATUS_BAR_W * 0.5,
-        status_color(notification.status()),
-    );
-
-    // Icon (if present)
-    let content_x = x_offset + STATUS_BAR_W + PADDING;
-    if let Some(key) = icon_key {
-        list.icon(key, content_x, y + PADDING, ICON_SIZE, ICON_SIZE);
-    }
-
-    let tx = content_x + if has_icon { ICON_SIZE + ICON_GAP } else { 0.0 };
-    let mut ty = y + PADDING;
-
-    // Title (1 line, ellipsized)
-    list.text(line_block(
-        font,
-        notification.title(),
-        tx,
-        ty,
-        max_text_w,
-        TEXT_COLOR,
-    ));
-    ty += LINE_H + SECTION_GAP;
-
-    // Message — one wrapped block, vertically clipped to the animated reveal
-    // height (2 lines collapsed → all lines expanded).
-    let message = notification.message();
-    if !message.trim().is_empty() {
-        let total_lines = wrapped_line_count(list, message, max_text_w);
-        let collapsed = total_lines.min(2) as f32;
-        let msg_lines = collapsed + (total_lines as f32 - collapsed) * expand_t;
-        let msg_h = msg_lines * LINE_H;
-
-        let c = text_rgba(TEXT_COLOR);
-        list.push_clip_viewport(GRect::new(tx, ty, max_text_w, msg_h));
-        list.text(
-            TextBlock::new(message, tx, ty)
-                .with_size(FONT_SIZE)
-                .with_max_width(max_text_w)
-                .with_wrap(WrapMode::WordOrGlyph)
-                .with_rgba(c[0], c[1], c[2], c[3])
-                .with_font(font.clone()),
-        );
-        list.pop_clip();
-        ty += msg_h;
-    }
-    ty += SECTION_GAP;
-
-    // Source (muted)
-    let source = if notification.source().is_empty() {
-        notification.server_label.clone()
-    } else {
-        format!("{} · {}", notification.source(), notification.server_label)
-    };
-    list.text(line_block(font, &source, tx, ty, max_text_w, MUTED_COLOR));
-
-    // Action buttons + X dismiss — topmost card only (stacked cards reserve the
-    // row height via card_height_for but stay behind the topmost card).
-    if is_topmost && !notification.payload.actions.is_empty() {
-        for (i, rect) in action_button_rects(list, notification, x_offset, y, h) {
-            let state = notification.action_states.get(i).copied();
-            let hovered = hovered_action == Some(i);
-            let label = &notification.payload.actions[i].label;
-            draw_action_button(
-                list, font, rect.x, rect.y, rect.w, rect.h, label, state, hovered,
-            );
-        }
-
-        if let Some(rect) = dismiss_button_rect(notification, x_offset, y, w) {
-            if dismiss_hovered {
-                list.rounded_rect(
-                    GRect::new(rect.x, rect.y, rect.w, rect.h),
-                    BTN_RADIUS,
-                    DISMISS_BTN_HOVER,
-                );
-            }
-            // Center the ✕ glyph within the button.
-            let glyph = "\u{00D7}"; // × multiplication sign
-            let gw = measure_w(list, glyph);
-            list.text(line_block(
-                font,
-                glyph,
-                rect.x + (rect.w - gw) * 0.5,
-                rect.y + (rect.h - LINE_H) * 0.5,
-                rect.w,
-                MUTED_COLOR,
-            ));
-        }
-    }
-
-    h
+    bottom + MARGIN
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::notification::{Action, NotificationPayload};
-    use wgpu_gameui::{DebugReport, HeadlessGpu, load_font_bytes, shared_font_system};
+    use wgpu_gameui::{DebugReport, HeadlessGpu, shared_font_system};
 
-    const FRAME_W: f32 = CARD_W + PADDING * 2.0;
+    const FRAME_W: f32 = POPUP_W;
+    const AWAY: (f32, f32) = (-1000.0, -1000.0);
 
     fn notification(id: i64, message: &str, actions: &[&str]) -> Notification {
         Notification::from_payload(
@@ -601,29 +666,20 @@ mod tests {
         )
     }
 
-    fn test_font() -> FontHandle {
-        load_font_bytes(
-            &shared_font_system(),
-            include_bytes!("../fonts/Hack-Regular.ttf"),
-        )
-        .expect("embedded test font must load")
-    }
-
     fn validate(notifications: &[Notification], expand_t: f32) -> (LayerStack, f32) {
         let mut layers = LayerStack::with_font_system(shared_font_system());
         let height = build_popup_frame(
             &mut layers,
-            &test_font(),
+            &Theme::forge(),
             notifications,
             0,
             false,
             expand_t,
             1.0,
-            None,
-            false,
+            AWAY,
         );
         let report =
-            DebugReport::measured_layers(&mut layers, GRect::new(0.0, 0.0, FRAME_W, height.ceil()));
+            DebugReport::measured_layers(&mut layers, Rect::new(0.0, 0.0, FRAME_W, height.ceil()));
         report.assert_clean();
         let expected_layers =
             notifications.len().min(MAX_VISIBLE) + usize::from(notifications.len() > MAX_VISIBLE);
@@ -667,7 +723,7 @@ mod tests {
         ];
         let (mut layers, height) = validate(&notifications, 0.0);
         let report =
-            DebugReport::measured_layers(&mut layers, GRect::new(0.0, 0.0, FRAME_W, height.ceil()));
+            DebugReport::measured_layers(&mut layers, Rect::new(0.0, 0.0, FRAME_W, height.ceil()));
         assert!(report.node("popup.card.1").is_some());
         assert!(report.node("popup.card.2").is_some());
         assert!(report.node("popup.card.3").is_some());
@@ -680,11 +736,11 @@ mod tests {
             .collect::<Vec<_>>();
         let (mut layers, height) = validate(&notifications, 0.0);
         let report =
-            DebugReport::measured_layers(&mut layers, GRect::new(0.0, 0.0, FRAME_W, height.ceil()));
+            DebugReport::measured_layers(&mut layers, Rect::new(0.0, 0.0, FRAME_W, height.ceil()));
         let indicator = report
             .node("popup.overflow_indicator")
             .expect("overflow indicator should be present");
-        assert!(indicator.bounds.y >= height - LINE_H - OVERFLOW_INDICATOR_BOTTOM_PAD);
+        assert!(indicator.bounds.y >= height - MARGIN - INDICATOR_H);
         assert_eq!(
             overflow_indicator_label(notifications.len()).as_deref(),
             Some("7 notifications total")
@@ -694,26 +750,16 @@ mod tests {
     #[test]
     fn popup_ongoing_indicator_renders_without_cards() {
         let mut layers = LayerStack::with_font_system(shared_font_system());
-        let height = build_popup_frame(
-            &mut layers,
-            &test_font(),
-            &[],
-            1,
-            false,
-            0.0,
-            1.0,
-            None,
-            false,
-        );
+        let height = build_popup_frame(&mut layers, &Theme::forge(), &[], 1, false, 0.0, 1.0, AWAY);
         let report =
-            DebugReport::measured_layers(&mut layers, GRect::new(0.0, 0.0, FRAME_W, height.ceil()));
+            DebugReport::measured_layers(&mut layers, Rect::new(0.0, 0.0, FRAME_W, height.ceil()));
         report.assert_clean();
         assert!(report.node("popup.ongoing_indicator").is_some());
         assert_eq!(
             ongoing_indicator_label(1).as_deref(),
             Some("1 ongoing notification")
         );
-        assert!(height > LINE_H);
+        assert!(height > INDICATOR_H);
     }
 
     #[test]
@@ -722,19 +768,23 @@ mod tests {
         let mut layers = LayerStack::with_font_system(shared_font_system());
         let height = build_popup_frame(
             &mut layers,
-            &test_font(),
+            &Theme::forge(),
             &notifications,
             2,
             false,
             0.0,
             1.0,
-            None,
-            false,
+            AWAY,
         );
         let report =
-            DebugReport::measured_layers(&mut layers, GRect::new(0.0, 0.0, FRAME_W, height.ceil()));
+            DebugReport::measured_layers(&mut layers, Rect::new(0.0, 0.0, FRAME_W, height.ceil()));
         report.assert_clean();
-        assert!(report.node("popup.card.1").unwrap().bounds.y >= popup_cards_y(2));
+        // The card's own rect (its layer also covers the shadow) starts
+        // below the indicator chip.
+        let view = CardView::popup(&notifications[0]);
+        let card = popup_front_rect(layers.base_mut(), &Theme::forge(), &view, 2, 0.0);
+        let indicator = report.node("popup.ongoing_indicator").unwrap().bounds;
+        assert!(card.y >= indicator.bottom() + INDICATOR_GAP);
         assert_eq!(
             ongoing_indicator_label(2).as_deref(),
             Some("2 ongoing notifications")
@@ -748,7 +798,7 @@ mod tests {
             .collect::<Vec<_>>();
         let (mut layers, height) = validate(&notifications, 0.0);
         let report =
-            DebugReport::measured_layers(&mut layers, GRect::new(0.0, 0.0, FRAME_W, height.ceil()));
+            DebugReport::measured_layers(&mut layers, Rect::new(0.0, 0.0, FRAME_W, height.ceil()));
         assert!(report.node("popup.overflow_indicator").is_none());
         assert_eq!(overflow_indicator_label(notifications.len()), None);
     }
@@ -771,7 +821,7 @@ mod tests {
             layers
                 .layers()
                 .iter()
-                .all(|layer| !layer.list.chrome_instances.is_empty())
+                .all(|layer| layer.list.chrome_instances().next().is_some())
         );
     }
 
@@ -785,9 +835,83 @@ mod tests {
 
     #[test]
     fn overlapping_popup_cards_have_opaque_backgrounds() {
-        assert_eq!(CARD_BG[3], 1.0);
-        assert_eq!(CARD_BG_HOVER[3], 1.0);
-        assert_eq!(CARD_BG_STACKED[3], 1.0);
+        let theme = Theme::forge();
+        for hovered in [false, true] {
+            match card_surface(&theme, hovered).background {
+                Background::Solid(c) => assert_eq!(c[3], 1.0),
+                other => panic!("expected a solid card fill, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn popup_shadow_fits_inside_the_window_margin() {
+        let shadow = popup_shadow(&Theme::forge());
+        let card = Rect::new(MARGIN, MARGIN, CARD_W, 80.0);
+        let ink = shadow.ink_rect(card);
+        assert!(ink.x >= 0.0 && ink.y >= 0.0, "{ink:?}");
+        assert!(ink.right() <= POPUP_W, "{ink:?}");
+        assert!(ink.bottom() <= card.bottom() + MARGIN, "{ink:?}");
+    }
+
+    #[test]
+    fn controls_sit_inside_the_card() {
+        let theme = Theme::forge();
+        let notification = notification(1, "Body", &["Open", "Snooze"]);
+        let view = CardView::popup(&notification);
+        let mut list = DrawList::with_font_system(shared_font_system());
+        let rect = popup_front_rect(&mut list, &theme, &view, 0, 0.0);
+        let actions = action_rects(&mut list, &theme, &view, rect);
+        assert_eq!(actions.len(), 2);
+        let close = close_rect(&theme, &view, rect).expect("cards with actions are closable");
+        for r in actions.iter().chain(std::iter::once(&close)) {
+            assert!(
+                r.x >= rect.x && r.right() <= rect.right(),
+                "{r:?} in {rect:?}"
+            );
+            assert!(
+                r.y >= rect.y && r.bottom() <= rect.bottom(),
+                "{r:?} in {rect:?}"
+            );
+        }
+        assert!(actions[0].right() < actions[1].x);
+        assert!(!close.contains(actions[1].x, actions[1].y));
+    }
+
+    #[test]
+    fn action_less_cards_have_no_close_key() {
+        let notification = notification(1, "Body", &[]);
+        let view = CardView::popup(&notification);
+        let rect = Rect::new(0.0, 0.0, CARD_W, 60.0);
+        assert!(close_rect(&Theme::forge(), &view, rect).is_none());
+    }
+
+    #[test]
+    fn long_messages_overflow_and_expand() {
+        let theme = Theme::forge();
+        let long = notification(1, &"word ".repeat(80), &[]);
+        let short = notification(2, "Short", &[]);
+        let mut list = DrawList::with_font_system(shared_font_system());
+        let long_view = CardView::popup(&long);
+        assert!(message_overflows(&mut list, &theme, &long_view, CARD_W));
+        assert!(!message_overflows(
+            &mut list,
+            &theme,
+            &CardView::popup(&short),
+            CARD_W
+        ));
+        let collapsed = card_height(&mut list, &theme, &long_view, CARD_W, 0.0);
+        let expanded = card_height(&mut list, &theme, &long_view, CARD_W, 1.0);
+        assert!(expanded > collapsed);
+    }
+
+    #[test]
+    fn status_strings_map_to_severity() {
+        assert_eq!(severity("success"), Severity::Success);
+        assert_eq!(severity("warning"), Severity::Warning);
+        assert_eq!(severity("error"), Severity::Error);
+        assert_eq!(severity("info"), Severity::Info);
+        assert_eq!(severity("anything else"), Severity::Info);
     }
 
     /// Generates a PNG and matching text/JSON layout report for manual review:
@@ -799,34 +923,40 @@ mod tests {
             eprintln!("No headless wgpu adapter; skipping popup screenshot");
             return;
         };
-        let font = test_font();
-        let notifications = [
-            notification(
-                1,
-                "This expanded notification demonstrates wrapped content and action controls.",
-                &["Open", "Dismiss"],
-            ),
-            notification(2, "A notification stacked behind the first card.", &[]),
-        ];
+        let theme = Theme::forge();
+        let mut front = notification(
+            1,
+            "This expanded notification demonstrates wrapped content and action controls, with enough text to need the hover expansion.",
+            &["Open", "Retry", "Dismiss"],
+        );
+        front.action_states = vec![ActionState::Idle, ActionState::Error, ActionState::Loading];
+        let mut rear = notification(2, "A notification stacked behind the first card.", &[]);
+        rear.payload.status = "warning".to_string();
+        let notifications = [front, rear];
         let mut layers = gpu.layer_stack();
+        // Hover the first action button so its hover face shows.
+        let mut probe = DrawList::with_font_system(shared_font_system());
+        let view = CardView::popup(&notifications[0]);
+        let rect = popup_front_rect(&mut probe, &theme, &view, 2, 1.0);
+        let first = action_rects(&mut probe, &theme, &view, rect)[0];
+        let cursor = (first.x + 4.0, first.y + 4.0);
         let height = build_popup_frame(
             &mut layers,
-            &font,
+            &theme,
             &notifications,
             2,
             true,
             1.0,
             1.0,
-            Some(0),
-            false,
+            cursor,
         );
         let size = (FRAME_W as u32, height.ceil() as u32);
         let report =
-            DebugReport::measured_layers(&mut layers, GRect::new(0.0, 0.0, FRAME_W, height.ceil()));
+            DebugReport::measured_layers(&mut layers, Rect::new(0.0, 0.0, FRAME_W, height.ceil()));
         report.assert_clean();
         let output = std::path::Path::new("target/ui-screenshots/popup");
         report.write_to_dir(output).expect("write popup report");
-        let pixels = gpu.capture_layers(&layers, size, wgpu::Color::TRANSPARENT);
+        let pixels = gpu.capture_layers(&layers, size, wgpu_gameui::Srgb::TRANSPARENT);
         wgpu_gameui::write_png(output.join("frame.png"), &pixels, size)
             .expect("write popup screenshot");
         println!("wrote {}", output.join("frame.png").display());

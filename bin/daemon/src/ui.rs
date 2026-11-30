@@ -13,49 +13,54 @@
 // work: we clear to `TRANSPARENT`).
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use wgpu_gameui::{
-    DrawList, FontHandle, FontSystemHandle, LayerStack, RenderStats, Theme, UiRenderer,
-    load_font_bytes, register_bundled_fonts, shared_font_system,
+    AtlasId, DrawList, FontSystemHandle, LayerStack, Placement, RenderStats, SpriteError, Theme,
+    UiRenderer, shared_font_system,
 };
 
 use crate::gpu::{GpuContext, WindowSurface};
 
-/// Embedded UI font — the same Hack Regular the retired `FontAtlas` used, kept
-/// for visual continuity across the renderer swap.
-static UI_FONT: &[u8] = include_bytes!("../fonts/Hack-Regular.ttf");
+/// Largest edge the shared icon atlas may grow to. Icons are 48 px squares
+/// (`icon::ICON_SIZE`), so 2048 holds well over a thousand of them.
+const ICON_ATLAS_MAX: u32 = 2048;
 
 /// Shared gameui rendering host. One per `GpuContext`, serving every window.
 pub struct UiHost {
     pub renderer: UiRenderer,
     pub font_system: FontSystemHandle,
-    /// Handle to the embedded Hack font, passed on every `TextBlock` so text
-    /// renders identically regardless of installed system fonts.
-    pub font: FontHandle,
+    /// The theme every window draws with (see [`theme`]). Shared so the
+    /// render paths can hold it while other `App` fields are borrowed.
+    pub theme: Arc<Theme>,
     /// Image-atlas keys currently registered in `renderer`, so we upload each
     /// icon once and can drop it on dismissal. Both the popup (`popup-{id}`) and
     /// the center (`center-{id}`) register into the same shared atlas.
     registered: HashSet<String>,
+    /// Shared atlas every notification icon is packed into, so a frame's icons
+    /// draw together instead of switching textures per card.
+    icon_atlas: AtlasId,
 }
 
 impl UiHost {
     pub fn new(gpu: &GpuContext) -> Self {
+        // The shared font system carries gameui's bundled IBM Plex Sans/Mono,
+        // which the Forge theme resolves to, so text looks the same whatever
+        // fonts the system has installed.
         let font_system = shared_font_system();
-        let font = load_font_bytes(&font_system, UI_FONT).unwrap_or_else(|e| {
-            tracing::warn!("Failed to load embedded UI font: {e}; falling back to bundled");
-            register_bundled_fonts(&font_system).unwrap_or_else(|| FontHandle(String::new()))
-        });
-        let renderer = UiRenderer::new(
+        let mut renderer = UiRenderer::new(
             &gpu.device,
             &gpu.queue,
             gpu.surface_format(),
             font_system.clone(),
         );
+        let icon_atlas = renderer.create_atlas(ICON_ATLAS_MAX);
         Self {
             renderer,
             font_system,
-            font,
+            theme: Arc::new(theme()),
             registered: HashSet::new(),
+            icon_atlas,
         }
     }
 
@@ -73,9 +78,30 @@ impl UiHost {
         if self.registered.contains(key) {
             return;
         }
-        self.renderer
-            .load_image_rgba8(key, img.width(), img.height(), img.as_raw());
-        self.registered.insert(key.to_string());
+        let (w, h) = img.dimensions();
+        let atlas = Placement::Atlas(self.icon_atlas);
+        let mut loaded = self
+            .renderer
+            .load_image_rgba8(key, w, h, img.as_raw(), atlas);
+        if let Err(SpriteError::AtlasFull { .. }) = loaded {
+            // Icons come and go with notifications; repack the holes they left
+            // before giving up on the shared atlas.
+            self.renderer.compact_atlas(self.icon_atlas);
+            loaded = self
+                .renderer
+                .load_image_rgba8(key, w, h, img.as_raw(), atlas);
+        }
+        if let Err(SpriteError::AtlasFull { .. }) = loaded {
+            loaded = self
+                .renderer
+                .load_image_rgba8(key, w, h, img.as_raw(), Placement::Own);
+        }
+        match loaded {
+            Ok(_) => {
+                self.registered.insert(key.to_string());
+            }
+            Err(e) => tracing::warn!("Failed to load icon {key}: {e:?}"),
+        }
     }
 
     /// Drop a previously-registered image so its atlas space can be reclaimed.
@@ -86,19 +112,53 @@ impl UiHost {
     }
 }
 
+/// What a frame composites onto a window surface: one `DrawList`, or a whole
+/// [`LayerStack`] (base list + modal/popup/dropdown layers).
+enum Frame<'a> {
+    List(&'a DrawList),
+    Layers(&'a LayerStack),
+}
+
 /// Render a `DrawList` to a window surface: acquire its current texture, clear to
-/// `clear_color` (use `wgpu::Color::TRANSPARENT` for the transparent popup/center
-/// windows, an opaque color for settings), composite the UI on top, and present.
+/// `clear` (`[0.0; 4]` for the transparent popup/center windows, the theme
+/// background for settings), composite the UI on top, and present.
 ///
-/// `scale` is the window's scale factor; gameui maps the DrawList's logical
-/// coordinates to the physical `surface.size` viewport with it.
+/// `clear` is a theme colour (sRGB-encoded, gameui's convention); the renderer
+/// converts it for whatever format the surface ended up with. `scale` is the
+/// window's scale factor; gameui maps the DrawList's logical coordinates to the
+/// physical `surface.size` viewport with it.
 pub fn render_surface(
     host: &mut UiHost,
     gpu: &GpuContext,
     surface: &WindowSurface,
     scale: f32,
-    clear_color: wgpu::Color,
+    clear: [f32; 4],
     list: &DrawList,
+) -> Option<RenderStats> {
+    present(host, gpu, surface, scale, clear, Frame::List(list))
+}
+
+/// Like [`render_surface`], but composites a whole [`LayerStack`]. The popup
+/// draws one layer per overlapping card, and the settings window draws its
+/// dropdown option lists in a floating popup layer above the form.
+pub fn render_surface_layers(
+    host: &mut UiHost,
+    gpu: &GpuContext,
+    surface: &WindowSurface,
+    scale: f32,
+    clear: [f32; 4],
+    layers: &LayerStack,
+) -> Option<RenderStats> {
+    present(host, gpu, surface, scale, clear, Frame::Layers(layers))
+}
+
+fn present(
+    host: &mut UiHost,
+    gpu: &GpuContext,
+    surface: &WindowSurface,
+    scale: f32,
+    clear: [f32; 4],
+    frame: Frame<'_>,
 ) -> Option<RenderStats> {
     let output = match surface.surface.get_current_texture() {
         Ok(t) => t,
@@ -126,7 +186,7 @@ pub fn render_surface(
                 view: &view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(clear_color),
+                    load: wgpu::LoadOp::Clear(host.renderer.clear_color(clear).color()),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -136,78 +196,26 @@ pub fn render_surface(
         });
     }
 
-    let stats = host.renderer.render(
-        &gpu.device,
-        &gpu.queue,
-        &mut encoder,
-        &view,
-        surface.size,
-        scale,
-        list,
-    );
-
-    gpu.queue.submit(std::iter::once(encoder.finish()));
-    output.present();
-    Some(stats)
-}
-
-/// Like [`render_surface`], but composites a whole [`LayerStack`] (base list +
-/// modal/popup/dropdown layers) instead of a single `DrawList`. The settings
-/// window uses this so its dropdown option lists draw in a floating popup layer
-/// above the form.
-pub fn render_surface_layers(
-    host: &mut UiHost,
-    gpu: &GpuContext,
-    surface: &WindowSurface,
-    scale: f32,
-    clear_color: wgpu::Color,
-    layers: &LayerStack,
-) -> Option<RenderStats> {
-    let output = match surface.surface.get_current_texture() {
-        Ok(t) => t,
-        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => return None,
-        Err(e) => {
-            tracing::error!("Surface error: {e}");
-            return None;
-        }
+    let stats = match frame {
+        Frame::List(list) => host.renderer.render(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &view,
+            surface.size,
+            scale,
+            list,
+        ),
+        Frame::Layers(layers) => host.renderer.render_layers(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &view,
+            surface.size,
+            scale,
+            layers,
+        ),
     };
-    let view = output
-        .texture
-        .create_view(&wgpu::TextureViewDescriptor::default());
-
-    let mut encoder = gpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("ui-layers-encoder"),
-        });
-
-    // Clear pass — gameui's pipelines use LoadOp::Load, so we own the clear.
-    {
-        let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("ui-layers-clear"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(clear_color),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
-    }
-
-    let stats = host.renderer.render_layers(
-        &gpu.device,
-        &gpu.queue,
-        &mut encoder,
-        &view,
-        surface.size,
-        scale,
-        layers,
-    );
 
     gpu.queue.submit(std::iter::once(encoder.finish()));
     output.present();
@@ -222,24 +230,9 @@ pub fn logical_cursor(physical: (f64, f64), scale: f64) -> (f64, f64) {
     (physical.0 / scale, physical.1 / scale)
 }
 
-/// Build the compact dark [`Theme`] used by the settings window. gameui's
-/// default theme is sized for game menus (44px buttons, 40px inputs); the
-/// settings form needs denser rows, so we start from the default palette and
-/// shrink the metrics. `animation_duration = 0.0` makes hover/press transitions
-/// instant, so the window only needs to redraw on input (no continuous repaint).
-pub fn settings_theme(font: FontHandle) -> Theme {
-    let mut t = Theme::default();
-    t.font = Some(font);
-    t.background = [0.12, 0.12, 0.14, 1.0];
-    t.panel = [0.149, 0.149, 0.172, 1.0]; // 38,38,44 — the settings panel fill
-    t.panel_border = [0.25, 0.25, 0.32, 1.0];
-    t.font_size = 14.0;
-    t.font_size_title = 20.0;
-    t.padding = 8.0;
-    t.spacing = 6.0;
-    t.border_radius = 4.0;
-    t.button_height = 26.0;
-    t.input_height = 24.0;
-    t.animation_duration = 0.0;
-    t
+/// The [`Theme`] for every window: gameui's Forge theme (near-black neutral
+/// surfaces, IBM Plex type, teal accent for state only). Forge already makes
+/// hover/press changes instant, so windows only redraw on input.
+pub fn theme() -> Theme {
+    Theme::forge()
 }
