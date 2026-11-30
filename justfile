@@ -15,6 +15,10 @@ build:
 dev:
     cargo run -p cross-notifier-daemon
 
+# Build and run the desktop daemon in release mode (extra args go to the daemon)
+start *args:
+    cargo run --release -p cross-notifier-daemon -- {{args}}
+
 # Run all workspace tests (Rust)
 test:
     cargo test --workspace
