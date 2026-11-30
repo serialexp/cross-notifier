@@ -134,10 +134,7 @@ impl Scheduler {
             if let Some(fired) = p.fired_at {
                 return fired > cutoff;
             }
-            if p.snoozed_until.is_some() {
-                return true;
-            }
-            false
+            p.snoozed_until.is_some()
         });
 
         // Merge fresh occurrences into the map. Preserve scheduler-owned
