@@ -34,6 +34,9 @@ use crate::store::SharedStore;
 /// locally-clicked action back into core to resolve its `/notify` long-poll.
 pub const LOCAL_SERVER_LABEL: &str = "local";
 
+/// `server_key` of notifications from the embedded local core.
+pub const LOCAL_SERVER_KEY: &str = "embedded:local";
+
 /// Live connection state for a single server, exposed to the UI.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ConnectionState {
@@ -128,12 +131,12 @@ async fn spawn_local_bridge(core: CoreState, event_proxy: EventLoopProxy<AppEven
         while let Some(msg) = rx.recv().await {
             let ev = match msg {
                 OutboundMessage::Notification(n) => AppEvent::IncomingNotification {
-                    server_key: "embedded:local".to_string(),
+                    server_key: LOCAL_SERVER_KEY.to_string(),
                     server_label: LOCAL_SERVER_LABEL.to_string(),
                     payload: core_notification_to_payload(n),
                 },
                 OutboundMessage::Resolved(r) => AppEvent::NotificationResolved {
-                    server_key: "embedded:local".to_string(),
+                    server_key: LOCAL_SERVER_KEY.to_string(),
                     resolved: ResolvedMessage {
                         notification_id: r.notification_id,
                         resolved_by: r.resolved_by,
@@ -143,7 +146,7 @@ async fn spawn_local_bridge(core: CoreState, event_proxy: EventLoopProxy<AppEven
                     },
                 },
                 OutboundMessage::Expired(e) => AppEvent::NotificationExpired {
-                    server_key: "embedded:local".to_string(),
+                    server_key: LOCAL_SERVER_KEY.to_string(),
                     expired: ExpiredMessage {
                         notification_id: e.notification_id,
                     },

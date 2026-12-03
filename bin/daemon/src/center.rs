@@ -181,10 +181,17 @@ impl CenterFrameState {
 
     /// The card for a stored notification.
     fn view<'a>(&self, notif: &'a StoredNotification) -> CardView<'a> {
+        let via_server = card::via_server(&notif.server_key, &notif.server_label);
         CardView {
             title: &notif.payload.title,
             message: &notif.payload.message,
-            meta: format_source_line(notif),
+            meta: card::meta_text(
+                &notif.payload.source,
+                via_server,
+                &notif.server_label,
+                Some(&format_time_ago(notif.created_at)),
+            ),
+            via_server,
             severity: card::severity(&notif.payload.status),
             icon_key: self
                 .icon_ids
@@ -588,15 +595,6 @@ pub enum CenterClick {
     CardBody(i64),
 }
 
-fn format_source_line(notif: &StoredNotification) -> String {
-    let time_ago = format_time_ago(notif.created_at);
-    if notif.payload.source.is_empty() {
-        format!("{} · {}", notif.server_label, time_ago)
-    } else {
-        format!("{} · {}", notif.payload.source, time_ago)
-    }
-}
-
 pub fn format_time_ago(created_at: DateTime<Utc>) -> String {
     let now = Utc::now();
     let duration = now.signed_duration_since(created_at);
@@ -746,7 +744,10 @@ mod tests {
 
     #[test]
     fn clear_all_fixed_caption_is_not_ellipsized() {
-        let notifications = [stored(1, "Message", &[])];
+        // A local notification, so the close key is the only Phosphor icon.
+        let mut notif = stored(1, "Message", &[]);
+        notif.server_key = crate::server::LOCAL_SERVER_KEY.to_string();
+        let notifications = [notif];
         let (mut list, _) = validate(&notifications, 0.0);
         let report = DebugReport::measured(&mut list, GRect::new(0.0, 0.0, CENTER_W, TEST_HEIGHT));
         let clear_all = report.node("\"Clear All\"").expect("Clear All text node");
@@ -800,22 +801,27 @@ mod tests {
             eprintln!("No headless wgpu adapter; skipping center screenshot");
             return;
         };
+        // A live card from a server, a timed-out one, and a local one.
+        let mut timed_out = stored(
+            2,
+            "A server closed this one's response window before anyone acted.",
+            &["Approve", "Reject"],
+        );
+        timed_out.timed_out = true;
+        let mut local = stored(
+            3,
+            "Long content wraps naturally inside the center panel without painting over the header or scrollbar.",
+            &[],
+        );
+        local.server_key = crate::server::LOCAL_SERVER_KEY.to_string();
         let notifications = [
             stored(
                 1,
                 "An expanded-looking center card with action buttons.",
                 &["Open", "Dismiss"],
             ),
-            stored(
-                2,
-                "A second notification demonstrates the normal card spacing.",
-                &[],
-            ),
-            stored(
-                3,
-                "Long content wraps naturally inside the center panel without painting over the header or scrollbar.",
-                &[],
-            ),
+            timed_out,
+            local,
         ];
         let mut list = gpu.draw_list();
         let mut state = CenterFrameState::new(TEST_HEIGHT);

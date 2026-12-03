@@ -723,7 +723,7 @@ impl App {
 
         // Exclusive originating from the embedded local core: resolve in-process
         // so a blocking `/notify` request returns the chosen action.
-        if server_key == "embedded:local" {
+        if server_key == server::LOCAL_SERVER_KEY {
             if action.open {
                 let _ = open::that(&action.url);
             }

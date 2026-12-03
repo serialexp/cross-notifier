@@ -14,6 +14,7 @@ use wgpu_gameui::{
 };
 
 use crate::notification::{ActionState, Notification};
+use crate::server::{LOCAL_SERVER_KEY, LOCAL_SERVER_LABEL};
 
 /// Width of a popup card.
 pub const CARD_W: f32 = 300.0;
@@ -37,6 +38,8 @@ const GAP: f32 = 9.0;
 const LINE_GAP: f32 = 2.0;
 /// Space above the metadata line.
 const META_GAP: f32 = 4.0;
+/// Space between the server icon and the metadata text.
+const META_ICON_GAP: f32 = 4.0;
 /// The body's line height, as a multiple of its size (Forge toast).
 const BODY_LEADING: f32 = 1.45;
 /// Body lines shown while a card is collapsed.
@@ -83,8 +86,12 @@ pub struct CardAction<'a> {
 pub struct CardView<'a> {
     pub title: &'a str,
     pub message: &'a str,
-    /// Muted metadata line under the body (source, server, time).
+    /// Muted metadata line under the body (sender, server, time); see
+    /// [`meta_text`].
     pub meta: String,
+    /// The notification arrived through a remote server: the metadata line
+    /// leads with a server icon.
+    pub via_server: bool,
     pub severity: Severity,
     /// Atlas key of the card's icon (registered in `UiHost`), if any.
     pub icon_key: Option<String>,
@@ -98,11 +105,13 @@ impl<'a> CardView<'a> {
     /// (a body click does nothing on them); action-less cards dismiss on any
     /// click, so they need none.
     pub fn popup(notification: &'a Notification) -> Self {
-        let meta = if notification.source().is_empty() {
-            notification.server_label.clone()
-        } else {
-            format!("{} · {}", notification.source(), notification.server_label)
-        };
+        let via_server = via_server(&notification.server_key, &notification.server_label);
+        let meta = meta_text(
+            notification.source(),
+            via_server,
+            &notification.server_label,
+            None,
+        );
         let actions: Vec<_> = notification
             .payload
             .actions
@@ -117,6 +126,7 @@ impl<'a> CardView<'a> {
             title: notification.title(),
             message: notification.message(),
             meta,
+            via_server,
             severity: severity(notification.status()),
             icon_key: notification
                 .icon
@@ -126,6 +136,37 @@ impl<'a> CardView<'a> {
             actions,
         }
     }
+}
+
+/// Whether a notification arrived through a remote server rather than this
+/// machine's own `/notify`. Records stored before origins were tracked have no
+/// `server_key`; their label still tells the two apart.
+pub fn via_server(server_key: &str, server_label: &str) -> bool {
+    if server_key.is_empty() {
+        !server_label.is_empty() && server_label != LOCAL_SERVER_LABEL
+    } else {
+        server_key != LOCAL_SERVER_KEY
+    }
+}
+
+/// The card's metadata line: the sender, then the server it came through (if
+/// any), then the age when given. A local notification with no sender reads
+/// "local" so the line is never blank.
+pub fn meta_text(source: &str, via_server: bool, server_label: &str, age: Option<&str>) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(3);
+    if !source.is_empty() {
+        parts.push(source);
+    }
+    if via_server {
+        parts.push(server_label);
+    }
+    if parts.is_empty() {
+        parts.push(LOCAL_SERVER_LABEL);
+    }
+    if let Some(age) = age {
+        parts.push(age);
+    }
+    parts.join(" · ")
 }
 
 /// How to paint one card.
@@ -154,6 +195,8 @@ struct Layout {
     body_full_h: f32,
     body_lines: f32,
     meta_h: f32,
+    /// Width taken by the server icon (and its gap) before the metadata text.
+    meta_icon_w: f32,
     has_body: bool,
     has_icon: bool,
 }
@@ -183,8 +226,19 @@ impl Layout {
             0.0
         };
         let body_lines = (body_full_h / body_line_h).round().max(1.0);
+        let meta_icon_w = if view.via_server {
+            meta_icon_side(s) + META_ICON_GAP
+        } else {
+            0.0
+        };
         let meta_h = list
-            .measure_block(&meta_block(s, &view.meta, 0.0, 0.0, text_w))
+            .measure_block(&meta_block(
+                s,
+                &view.meta,
+                0.0,
+                0.0,
+                (text_w - meta_icon_w).max(1.0),
+            ))
             .1;
         Self {
             content_x,
@@ -195,6 +249,7 @@ impl Layout {
             body_full_h,
             body_lines,
             meta_h,
+            meta_icon_w,
             has_body,
             has_icon,
         }
@@ -248,6 +303,11 @@ fn meta_block(s: &StyleResolver, text: &str, x: f32, y: f32, w: f32) -> TextBloc
     s.mono_block(text, x, y, TextSize::Meta, Ink::Muted)
         .with_max_width(w)
         .with_ellipsis()
+}
+
+/// Side of the server icon on the metadata line: the line's own text size.
+fn meta_icon_side(s: &StyleResolver) -> f32 {
+    s.text_size(TextSize::Meta)
 }
 
 fn close_key() -> IconKey {
@@ -440,7 +500,21 @@ pub fn draw_card(list: &mut DrawList, theme: &Theme, view: &CardView, paint: Car
             }
 
             y += META_GAP;
-            list.text(meta_block(&s, &view.meta, layout.text_x, y, layout.text_w));
+            if view.via_server {
+                let side = meta_icon_side(&s);
+                list.phosphor_icon(
+                    Rect::new(layout.text_x, y + (layout.meta_h - side) / 2.0, side, side),
+                    PhosphorIcon::HardDrives,
+                    s.ink(Ink::Muted),
+                );
+            }
+            list.text(meta_block(
+                &s,
+                &view.meta,
+                layout.text_x + layout.meta_icon_w,
+                y,
+                (layout.text_w - layout.meta_icon_w).max(1.0),
+            ));
         },
     );
 
@@ -903,6 +977,63 @@ mod tests {
         let collapsed = card_height(&mut list, &theme, &long_view, CARD_W, 0.0);
         let expanded = card_height(&mut list, &theme, &long_view, CARD_W, 1.0);
         assert!(expanded > collapsed);
+    }
+
+    #[test]
+    fn meta_line_names_the_server_only_for_remote_notifications() {
+        assert!(via_server("wss://home/ws", "home"));
+        assert!(!via_server(LOCAL_SERVER_KEY, LOCAL_SERVER_LABEL));
+        assert!(via_server("", "home"));
+        assert!(!via_server("", LOCAL_SERVER_LABEL));
+        assert!(!via_server("", ""));
+
+        assert_eq!(meta_text("sso", true, "home", None), "sso · home");
+        assert_eq!(meta_text("sso", false, "local", None), "sso");
+        assert_eq!(meta_text("", true, "home", Some("5m ago")), "home · 5m ago");
+        assert_eq!(
+            meta_text("", false, "local", Some("just now")),
+            "local · just now"
+        );
+    }
+
+    #[test]
+    fn remote_cards_draw_a_server_icon_and_local_cards_do_not() {
+        let theme = Theme::forge();
+        let remote = notification(1, "From a server", &[]);
+        let mut local = notification(2, "From this machine", &[]);
+        local.server_key = LOCAL_SERVER_KEY.to_string();
+        local.server_label = LOCAL_SERVER_LABEL.to_string();
+
+        let remote_view = CardView::popup(&remote);
+        assert!(remote_view.via_server);
+        assert_eq!(remote_view.meta, "Tests · Test server");
+        let local_view = CardView::popup(&local);
+        assert!(!local_view.via_server);
+        assert_eq!(local_view.meta, "Tests");
+
+        for (view, icons) in [(&remote_view, 1), (&local_view, 0)] {
+            let mut list = DrawList::with_font_system(shared_font_system());
+            let rect = Rect::new(
+                0.0,
+                0.0,
+                CARD_W,
+                card_height(&mut list, &theme, view, CARD_W, 0.0),
+            );
+            draw_card(
+                &mut list,
+                &theme,
+                view,
+                CardPaint {
+                    rect,
+                    expand_t: 0.0,
+                    hovered: false,
+                    controls: None,
+                    shadow: false,
+                },
+            );
+            assert_eq!(list.icons_msdf.len(), icons);
+            DebugReport::measured(&mut list, rect).assert_clean();
+        }
     }
 
     #[test]
