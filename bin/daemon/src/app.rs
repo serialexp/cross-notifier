@@ -74,8 +74,17 @@ pub enum AppEvent {
     /// Config file changed on disk — reload it.
     ConfigChanged,
 
-    /// User requested manual reconnect for a specific server.
-    ReconnectServer { url: String },
+    /// Settings window's Test button: check that `url` accepts `secret`
+    /// (the values currently in the form, saved or not) with a one-off
+    /// handshake. The running clients are not touched.
+    TestServer { url: String, secret: String },
+
+    /// Outcome of a [`AppEvent::TestServer`] check, for exactly these values.
+    ServerTestResult {
+        url: String,
+        secret: String,
+        outcome: Result<(), String>,
+    },
 
     /// Request to quit the application.
     Quit,
@@ -153,7 +162,11 @@ impl std::fmt::Debug for AppEvent {
             ),
             Self::OpenSettings => write!(f, "OpenSettings"),
             Self::ConfigChanged => write!(f, "ConfigChanged"),
-            Self::ReconnectServer { url } => write!(f, "ReconnectServer({})", url),
+            // Never print the secret.
+            Self::TestServer { url, .. } => write!(f, "TestServer({url})"),
+            Self::ServerTestResult { url, outcome, .. } => {
+                write!(f, "ServerTestResult({url}, {outcome:?})")
+            }
             Self::Quit => write!(f, "Quit"),
         }
     }

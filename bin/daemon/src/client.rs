@@ -22,6 +22,8 @@ const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const GRACE_PERIOD: Duration = Duration::from_secs(2);
+/// How long the settings window's Test button waits for a handshake.
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Spawns a WebSocket client task that reconnects automatically.
 /// Returns a handle that can be used to shut down the client.
@@ -105,7 +107,6 @@ async fn client_loop(
     connected: Arc<AtomicBool>,
 ) {
     let mut backoff = MIN_BACKOFF;
-    let mut was_connected = false;
 
     loop {
         if shutdown.try_recv().is_ok() {
@@ -132,6 +133,9 @@ async fn client_loop(
             }
             Err(e) => {
                 let formatted = format!("{:#}", e);
+                // Only a session that actually came up can be "lost"; a
+                // failed handshake on a retry is still a failure to connect.
+                let was_connected = connected.load(Ordering::Relaxed);
                 if was_connected {
                     tokio::time::sleep(GRACE_PERIOD).await;
                     warn!("Connection to {} lost: {}", server_label, formatted);
@@ -145,7 +149,6 @@ async fn client_loop(
         // Mark disconnected so queued actions fall back to local execution
         // until we reconnect.
         connected.store(false, Ordering::Relaxed);
-        was_connected = true;
         let _ = event_proxy.send_event(AppEvent::ConnectionStatus {
             server_url: url.clone(),
             connected: false,
@@ -174,36 +177,10 @@ async fn connect_and_run(
     connected: &AtomicBool,
 ) -> anyhow::Result<()> {
     let server_url = url.to_string();
-    // Parse the URL so we can derive the Host header. tungstenite fills in
-    // handshake headers automatically when given a bare URL, but because we
-    // attach custom headers (Authorization, X-Client-Name) we pass a full
-    // Request — which means WE are responsible for every required header,
-    // including Host. Omitting it causes tungstenite to reject the request
-    // with "Missing, duplicated or incorrect header host".
-    let uri: tungstenite::http::Uri = url
-        .parse()
-        .map_err(|e| anyhow::anyhow!("invalid server URL {:?}: {}", url, e))?;
-    let host = uri
-        .authority()
-        .ok_or_else(|| anyhow::anyhow!("server URL {:?} has no host", url))?
-        .as_str()
-        .to_string();
-
-    let request = tungstenite::http::Request::builder()
-        .uri(url)
-        .header("Host", host)
-        .header("Authorization", format!("Bearer {}", secret))
-        .header("X-Client-Name", client_name)
-        .header("Connection", "Upgrade")
-        .header("Upgrade", "websocket")
-        .header("Sec-WebSocket-Version", "13")
-        .header(
-            "Sec-WebSocket-Key",
-            tungstenite::handshake::client::generate_key(),
-        )
-        .body(())?;
-
-    let (ws_stream, _) = tokio_tungstenite::connect_async(request).await?;
+    let request = handshake_request(url, secret, client_name)?;
+    let (ws_stream, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .map_err(|e| anyhow::anyhow!(describe_connect_error(&e)))?;
     let (mut write, mut read) = ws_stream.split();
 
     info!("Connected to {}", server_label);
@@ -255,6 +232,74 @@ async fn connect_and_run(
                     None => return Ok(()),
                 }
             }
+        }
+    }
+}
+
+/// Builds the authenticated WebSocket handshake request.
+///
+/// tungstenite fills in handshake headers automatically when given a bare
+/// URL, but because we attach custom headers (Authorization, X-Client-Name)
+/// we pass a full Request — which means WE are responsible for every
+/// required header, including Host. Omitting it causes tungstenite to reject
+/// the request with "Missing, duplicated or incorrect header host".
+fn handshake_request(
+    url: &str,
+    secret: &str,
+    client_name: &str,
+) -> anyhow::Result<tungstenite::http::Request<()>> {
+    let uri: tungstenite::http::Uri = url
+        .parse()
+        .map_err(|e| anyhow::anyhow!("invalid server URL {:?}: {}", url, e))?;
+    let host = uri
+        .authority()
+        .ok_or_else(|| anyhow::anyhow!("server URL {:?} has no host", url))?
+        .as_str()
+        .to_string();
+
+    Ok(tungstenite::http::Request::builder()
+        .uri(url)
+        .header("Host", host)
+        .header("Authorization", format!("Bearer {}", secret))
+        .header("X-Client-Name", client_name)
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header(
+            "Sec-WebSocket-Key",
+            tungstenite::handshake::client::generate_key(),
+        )
+        .body(())?)
+}
+
+/// Explains a failed handshake in the user's terms. A 401 means the server
+/// is reachable but does not accept the secret, which is the one failure
+/// the user can fix from the settings form, so it gets its own wording.
+pub fn describe_connect_error(e: &tungstenite::Error) -> String {
+    match e {
+        tungstenite::Error::Http(resp)
+            if resp.status() == tungstenite::http::StatusCode::UNAUTHORIZED =>
+        {
+            "Secret rejected by server (401 Unauthorized)".to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// One-off check that `url` accepts `secret`: performs the WebSocket
+/// handshake and closes the connection straight away. Used by the settings
+/// window's Test button, so it never touches the running clients.
+pub async fn test_connection(url: &str, secret: &str, client_name: &str) -> Result<(), String> {
+    let request = handshake_request(url, secret, client_name).map_err(|e| format!("{e:#}"))?;
+    match tokio::time::timeout(TEST_TIMEOUT, tokio_tungstenite::connect_async(request)).await {
+        Err(_) => Err(format!(
+            "No answer from server within {}s",
+            TEST_TIMEOUT.as_secs()
+        )),
+        Ok(Err(e)) => Err(describe_connect_error(&e)),
+        Ok(Ok((mut ws, _))) => {
+            let _ = ws.close(None).await;
+            Ok(())
         }
     }
 }
@@ -330,5 +375,63 @@ fn handle_message(
                 error!("Failed to parse server-info from {}: {}", server_label, e);
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cross_notifier_core::{CoreState, router};
+    use tokio::net::TcpListener;
+
+    const SECRET: &str = "right-secret";
+
+    /// Starts the real server router on a free port and returns its WS URL.
+    async fn spawn_server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router(CoreState::new(SECRET)))
+                .await
+                .unwrap();
+        });
+        format!("ws://{addr}/ws")
+    }
+
+    #[tokio::test]
+    async fn test_connection_accepts_the_right_secret() {
+        let url = spawn_server().await;
+        assert_eq!(test_connection(&url, SECRET, "test").await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn test_connection_names_a_rejected_secret() {
+        let url = spawn_server().await;
+        let err = test_connection(&url, "wrong-secret", "test")
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Secret rejected by server (401 Unauthorized)");
+    }
+
+    #[tokio::test]
+    async fn test_connection_reports_an_unreachable_server() {
+        // Bind then drop, so the port is very likely closed.
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let err = test_connection(&format!("ws://{addr}/ws"), SECRET, "test")
+            .await
+            .unwrap_err();
+        assert!(!err.contains("Secret rejected"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_connection_rejects_a_url_without_host() {
+        let err = test_connection("not a url", SECRET, "test")
+            .await
+            .unwrap_err();
+        assert!(err.contains("invalid server URL"), "{err}");
     }
 }

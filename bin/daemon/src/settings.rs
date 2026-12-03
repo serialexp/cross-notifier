@@ -100,9 +100,83 @@ struct ServerEntry {
     label: String,
     url: String,
     secret: String,
+    /// The (url, secret) the running client for this row was started with,
+    /// i.e. the saved values. `None` for rows added since the window opened.
+    /// `connected` / `last_error` describe that client, so they only apply
+    /// while the form still holds these values.
+    live: Option<(String, String)>,
     connected: bool,
     /// Most recent connection error (when disconnected). Shown inline.
     last_error: Option<String>,
+}
+
+impl ServerEntry {
+    fn blank() -> Self {
+        Self {
+            label: String::new(),
+            url: String::new(),
+            secret: String::new(),
+            live: None,
+            connected: false,
+            last_error: None,
+        }
+    }
+
+    /// The values currently in the form, as a test-result key.
+    fn form_key(&self) -> (String, String) {
+        (self.url.clone(), self.secret.clone())
+    }
+
+    /// True while the form holds the values the running client uses.
+    fn is_live(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|(url, secret)| *url == self.url && *secret == self.secret)
+    }
+}
+
+/// Outcome of the Test button for one exact (url, secret) pair.
+#[derive(Clone, Debug, PartialEq)]
+enum ServerTest {
+    Running,
+    Passed,
+    Failed(String),
+}
+
+/// What a server row shows, always describing the values in the form.
+#[derive(Clone, Debug, PartialEq)]
+enum RowStatus {
+    /// Form holds the saved values; their running client is connected.
+    Connected,
+    /// Form holds the saved values; their running client is not connected.
+    Disconnected(Option<String>),
+    Testing,
+    TestPassed,
+    TestFailed(String),
+    /// Edited (or new) values nobody has tested yet.
+    Untested,
+}
+
+/// A test of exactly the form's values wins, because it is the user's latest
+/// explicit check. Otherwise the running client speaks for the row, but
+/// only while the form still holds the values it was started with.
+fn row_status(entry: &ServerEntry, tests: &HashMap<(String, String), ServerTest>) -> RowStatus {
+    if let Some(test) = tests.get(&entry.form_key()) {
+        return match test {
+            ServerTest::Running => RowStatus::Testing,
+            ServerTest::Passed => RowStatus::TestPassed,
+            ServerTest::Failed(e) => RowStatus::TestFailed(e.clone()),
+        };
+    }
+    if entry.is_live() {
+        if entry.connected {
+            RowStatus::Connected
+        } else {
+            RowStatus::Disconnected(entry.last_error.clone())
+        }
+    } else {
+        RowStatus::Untested
+    }
 }
 
 struct RuleEntry {
@@ -132,6 +206,9 @@ struct SettingsState {
     /// across all servers. Refreshed alongside connection status; empty
     /// when no server is pushing reminders. Display-only.
     server_feeds: Vec<ServerCalendarFeed>,
+    /// Test button outcomes, keyed by the exact (url, secret) tested so a
+    /// result never describes values the form no longer holds.
+    server_tests: HashMap<(String, String), ServerTest>,
 }
 
 /// One advertised calendar feed, attributed to the server it came from
@@ -304,6 +381,7 @@ impl SettingsState {
                     label: s.label.clone(),
                     url: s.url.clone(),
                     secret: s.secret.clone(),
+                    live: Some((s.url.clone(), s.secret.clone())),
                     connected: st.map(|s| s.connected).unwrap_or(false),
                     last_error: st.and_then(|s| s.last_error.clone()),
                 }
@@ -373,6 +451,7 @@ impl SettingsState {
             ongoing_renotify_minutes: config.ongoing_renotify_minutes,
             calendar: config.calendar.as_ref().map(CalendarEntry::from_config),
             server_feeds,
+            server_tests: HashMap::new(),
         }
     }
 
@@ -566,7 +645,8 @@ impl SettingsWindow {
     fn sync_connection_status(&mut self) {
         if let Ok(map) = self.connections.try_read() {
             for entry in &mut self.state.servers {
-                match map.get(&entry.url) {
+                let live_url = entry.live.as_ref().map(|(url, _)| url);
+                match live_url.and_then(|url| map.get(url)) {
                     Some(st) => {
                         entry.connected = st.connected;
                         entry.last_error = st.last_error.clone();
@@ -581,7 +661,8 @@ impl SettingsWindow {
             // section reflects the latest advertisement.
             self.state.server_feeds.clear();
             for entry in &self.state.servers {
-                if let Some(st) = map.get(&entry.url) {
+                let live_url = entry.live.as_ref().map(|(url, _)| url);
+                if let Some(st) = live_url.and_then(|url| map.get(url)) {
                     let server_label = if entry.label.is_empty() {
                         entry.url.clone()
                     } else {
@@ -797,6 +878,22 @@ impl SettingsWindow {
     pub fn take_result(&mut self) -> Option<SettingsResult> {
         self.result.take()
     }
+
+    /// Record the outcome of a Test for exactly these values. Ignored when
+    /// the test was not started from this window (e.g. it was reopened).
+    pub fn set_test_result(&mut self, url: &str, secret: &str, outcome: Result<(), String>) {
+        if let Some(slot) = self
+            .state
+            .server_tests
+            .get_mut(&(url.to_string(), secret.to_string()))
+        {
+            *slot = match outcome {
+                Ok(()) => ServerTest::Passed,
+                Err(e) => ServerTest::Failed(e),
+            };
+            self.window.request_redraw();
+        }
+    }
 }
 
 // ── UI building (free functions over the interactive UiContext) ─────────
@@ -944,20 +1041,12 @@ fn draw_servers(
     let row_h = 24.0;
 
     for i in 0..state.servers.len() {
-        // Row: [status dot] Label [..] URL [..] Secret [..] Reconnect  X
+        // Row: [status dot] Label [..] URL [..] Secret [..] Test  X
         ui.set_auto_advance(false);
-        let s = &state.servers[i];
-        let dot = if s.connected {
-            C_OK
-        } else if s.last_error.is_some() {
-            C_ERR
-        } else {
-            C_GRAY
-        };
         let label_size = ui.text_line_size("Label");
         let url_label_size = ui.text_line_size("URL");
         let secret_label_size = ui.text_line_size("Secret");
-        let reconnect_size = ui.text_button_size("Reconnect");
+        let test_size = ui.text_button_size("Test");
 
         const DOT: NodeId = NodeId(1);
         const LABEL_CAPTION: NodeId = NodeId(2);
@@ -966,7 +1055,7 @@ fn draw_servers(
         const URL_INPUT: NodeId = NodeId(5);
         const SECRET_CAPTION: NodeId = NodeId(6);
         const SECRET_INPUT: NodeId = NodeId(7);
-        const RECONNECT: NodeId = NodeId(8);
+        const TEST: NodeId = NodeId(8);
         const REMOVE: NodeId = NodeId(9);
 
         let row = HStack::from_children(
@@ -987,16 +1076,13 @@ fn draw_servers(
                     .align(CrossAlign::Center)
                     .id(SECRET_CAPTION),
                 StackChild::fixed(90.0, row_h).id(SECRET_INPUT),
-                StackChild::fit(reconnect_size.0, row_h).id(RECONNECT),
+                StackChild::fit(test_size.0, row_h).id(TEST),
                 StackChild::fixed(24.0, row_h).id(REMOVE),
             ],
         )
         .layout(Rect::new(0.0, 0.0, content_w, row_h));
         let cell = |id| row.get_by_id(id).expect("server row slot");
 
-        ui.draw_in_rect(cell(DOT), false, |ui| {
-            ui.rounded_rect(10.0, 10.0, 5.0, dot);
-        });
         ui.draw_in_rect(cell(LABEL_CAPTION), false, |ui| {
             ui.text_line("Label", C_DIM);
         });
@@ -1031,14 +1117,24 @@ fn draw_servers(
             );
         });
 
-        let url = state.servers[i].url.clone();
-        let can_reconnect = !url.is_empty();
-        ui.draw_in_rect(cell(RECONNECT), false, |ui| {
-            ui.enabled_scope(can_reconnect, |ui| {
-                if ui.text_button("Reconnect", None, Some(row_h))
+        // Status comes after the inputs so it already reflects this
+        // frame's edits.
+        let status = row_status(&state.servers[i], &state.server_tests);
+        ui.draw_in_rect(cell(DOT), false, |ui| {
+            ui.rounded_rect(10.0, 10.0, 5.0, status_dot(&status));
+        });
+
+        let can_test = !state.servers[i].url.is_empty() && status != RowStatus::Testing;
+        ui.draw_in_rect(cell(TEST), false, |ui| {
+            ui.enabled_scope(can_test, |ui| {
+                if ui.text_button("Test", None, Some(row_h))
                     && let Some(event_proxy) = event_proxy
                 {
-                    let _ = event_proxy.send_event(AppEvent::ReconnectServer { url: url.clone() });
+                    let (url, secret) = state.servers[i].form_key();
+                    state
+                        .server_tests
+                        .insert((url.clone(), secret.clone()), ServerTest::Running);
+                    let _ = event_proxy.send_event(AppEvent::TestServer { url, secret });
                 }
             });
         });
@@ -1051,13 +1147,13 @@ fn draw_servers(
         ui.set_auto_advance(true);
         ui.advance_cursor(row_h + 2.0);
 
-        // Inline error under the row, when disconnected and we know why.
-        if !state.servers[i].connected
-            && let Some(err) = &state.servers[i].last_error
+        // One line under the row saying what the dot means.
+        let entry = &state.servers[i];
+        if let Some((message, color)) = row_message(&status, entry.is_live(), !entry.url.is_empty())
         {
             ui.push();
             ui.translate(18.0, 0.0);
-            ui.text_line(&format!("⚠ {err}"), C_ERR);
+            ui.text_line(&message, color);
             ui.pop();
             ui.advance_cursor(18.0);
         }
@@ -1069,15 +1165,39 @@ fn draw_servers(
 
     gap(ui, 2.0);
     if ui.text_button("+ Add Server", None, Some(24.0)) {
-        state.servers.push(ServerEntry {
-            label: String::new(),
-            url: String::new(),
-            secret: String::new(),
-            connected: false,
-            last_error: None,
-        });
+        state.servers.push(ServerEntry::blank());
     }
     let _ = content_w;
+}
+
+fn status_dot(status: &RowStatus) -> [f32; 4] {
+    match status {
+        RowStatus::Connected | RowStatus::TestPassed => C_OK,
+        RowStatus::Disconnected(Some(_)) | RowStatus::TestFailed(_) => C_ERR,
+        RowStatus::Testing => C_WARN,
+        RowStatus::Disconnected(None) | RowStatus::Untested => C_GRAY,
+    }
+}
+
+/// The line shown under a server row, if any.
+fn row_message(status: &RowStatus, is_live: bool, has_url: bool) -> Option<(String, [f32; 4])> {
+    match status {
+        RowStatus::Connected | RowStatus::Disconnected(None) => None,
+        RowStatus::Disconnected(Some(err)) | RowStatus::TestFailed(err) => {
+            Some((format!("⚠ {err}"), C_ERR))
+        }
+        RowStatus::Testing => Some(("Testing…".to_string(), C_DIM)),
+        RowStatus::TestPassed if is_live => Some(("Connection OK".to_string(), C_OK)),
+        RowStatus::TestPassed => Some((
+            "Connection OK. Save to start using these values.".to_string(),
+            C_OK,
+        )),
+        RowStatus::Untested if has_url => Some((
+            "Not in use until saved. Press Test to check these values.".to_string(),
+            C_DIM,
+        )),
+        RowStatus::Untested => None,
+    }
 }
 
 fn draw_rules(
@@ -1724,12 +1844,15 @@ mod tests {
     const TEST_W: f32 = 700.0;
     const TEST_H: f32 = 700.0;
 
-    fn build_test_layers(config: &Config, width: f32, height: f32) -> (LayerStack, SettingsState) {
+    fn build_state_layers(
+        mut state: SettingsState,
+        width: f32,
+        height: f32,
+    ) -> (LayerStack, SettingsState) {
         let theme = crate::ui::theme();
         let mut layers = LayerStack::with_font_system(shared_font_system());
         let mut ui_state = UiState::new();
         let mut input = InputState::default();
-        let mut state = SettingsState::from_config(config, &HashMap::new());
         let mut result = None;
         let mut pending_sound = None;
 
@@ -1765,7 +1888,15 @@ mod tests {
     }
 
     fn assert_settings_layout_clean(config: &Config, width: f32, height: f32) {
-        let (mut layers, _) = build_test_layers(config, width, height);
+        assert_settings_state_layout_clean(
+            SettingsState::from_config(config, &HashMap::new()),
+            width,
+            height,
+        );
+    }
+
+    fn assert_settings_state_layout_clean(state: SettingsState, width: f32, height: f32) {
+        let (mut layers, _) = build_state_layers(state, width, height);
         // Scroll content legitimately extends beyond the physical screen and is
         // hidden by the ScrollView viewport. Keep all structural/clipping lints,
         // but do not classify those off-screen content rows as frame defects.
@@ -1870,7 +2001,7 @@ mod tests {
             eprintln!("No headless wgpu adapter; skipping settings screenshot");
             return;
         };
-        let (mut layers, _) = build_test_layers(&make_test_config(), TEST_W, TEST_H);
+        let (mut layers, _) = build_state_layers(state_with_every_server_message(), TEST_W, TEST_H);
         let lints = LintConfig {
             off_screen: false,
             ..LintConfig::default()
@@ -1997,6 +2128,153 @@ mod tests {
         assert_eq!(result.rules.rules[0].action, RuleAction::Silent);
     }
 
+    fn saved_entry(connected: bool, last_error: Option<&str>) -> ServerEntry {
+        ServerEntry {
+            label: "Work".into(),
+            url: "wss://host/ws".into(),
+            secret: "saved".into(),
+            live: Some(("wss://host/ws".into(), "saved".into())),
+            connected,
+            last_error: last_error.map(str::to_string),
+        }
+    }
+
+    fn key(url: &str, secret: &str) -> (String, String) {
+        (url.to_string(), secret.to_string())
+    }
+
+    #[test]
+    fn unedited_row_shows_its_running_client() {
+        let tests = HashMap::new();
+        assert_eq!(
+            row_status(&saved_entry(true, None), &tests),
+            RowStatus::Connected
+        );
+        assert_eq!(
+            row_status(&saved_entry(false, Some("boom")), &tests),
+            RowStatus::Disconnected(Some("boom".into()))
+        );
+    }
+
+    #[test]
+    fn edited_secret_does_not_inherit_the_running_clients_status() {
+        // The bug this replaces: the old secret's client was failing, the
+        // user typed the new one, and the row kept describing the old one.
+        let mut entry = saved_entry(false, Some("Secret rejected by server (401 Unauthorized)"));
+        entry.secret = "new".into();
+        assert_eq!(row_status(&entry, &HashMap::new()), RowStatus::Untested);
+
+        let mut tests = HashMap::new();
+        tests.insert(key("wss://host/ws", "new"), ServerTest::Passed);
+        assert_eq!(row_status(&entry, &tests), RowStatus::TestPassed);
+    }
+
+    #[test]
+    fn test_results_apply_only_to_the_exact_values_tested() {
+        let mut tests = HashMap::new();
+        tests.insert(key("wss://host/ws", "saved"), ServerTest::Running);
+        let mut entry = saved_entry(true, None);
+        assert_eq!(row_status(&entry, &tests), RowStatus::Testing);
+
+        tests.insert(
+            key("wss://host/ws", "saved"),
+            ServerTest::Failed("nope".into()),
+        );
+        assert_eq!(
+            row_status(&entry, &tests),
+            RowStatus::TestFailed("nope".into())
+        );
+
+        // Typing one more character leaves that result behind.
+        entry.secret.push('x');
+        assert_eq!(row_status(&entry, &tests), RowStatus::Untested);
+        // And typing it back brings it back.
+        entry.secret.pop();
+        assert_eq!(
+            row_status(&entry, &tests),
+            RowStatus::TestFailed("nope".into())
+        );
+    }
+
+    #[test]
+    fn new_rows_are_untested_until_tested() {
+        let mut entry = ServerEntry::blank();
+        entry.url = "wss://other/ws".into();
+        assert_eq!(row_status(&entry, &HashMap::new()), RowStatus::Untested);
+    }
+
+    #[test]
+    fn row_messages_say_whether_the_values_are_in_use() {
+        assert_eq!(row_message(&RowStatus::Connected, true, true), None);
+        assert_eq!(
+            row_message(&RowStatus::TestPassed, true, true).unwrap().0,
+            "Connection OK"
+        );
+        assert!(
+            row_message(&RowStatus::TestPassed, false, true)
+                .unwrap()
+                .0
+                .contains("Save")
+        );
+        assert!(
+            row_message(&RowStatus::Untested, false, true)
+                .unwrap()
+                .0
+                .contains("Test")
+        );
+        // An empty new row has nothing to say yet.
+        assert_eq!(row_message(&RowStatus::Untested, false, false), None);
+        assert_eq!(
+            row_message(&RowStatus::TestFailed("bad".into()), false, true)
+                .unwrap()
+                .1,
+            C_ERR
+        );
+    }
+
+    /// Default config plus one server row for each status message.
+    fn state_with_every_server_message() -> SettingsState {
+        let mut config = make_test_config();
+        for (i, label) in ["Edited", "Testing", "Passed", "Failed"].iter().enumerate() {
+            config.servers.push(Server {
+                url: format!("ws://host{}:9876/ws", i + 3),
+                secret: "s".into(),
+                label: label.to_string(),
+            });
+        }
+        let mut state = SettingsState::from_config(&config, &HashMap::new());
+        state.servers[2].secret = "edited".into();
+        let tests = [
+            (3, ServerTest::Running),
+            (4, ServerTest::Passed),
+            (
+                5,
+                ServerTest::Failed("Secret rejected by server (401 Unauthorized)".into()),
+            ),
+        ];
+        for (row, outcome) in tests {
+            state
+                .server_tests
+                .insert(state.servers[row].form_key(), outcome);
+        }
+        state
+    }
+
+    #[test]
+    fn settings_frame_with_every_server_message_is_layout_clean() {
+        let state = state_with_every_server_message();
+        let statuses: Vec<RowStatus> = state
+            .servers
+            .iter()
+            .map(|s| row_status(s, &state.server_tests))
+            .collect();
+        assert_eq!(statuses[2], RowStatus::Untested);
+        assert_eq!(statuses[3], RowStatus::Testing);
+        assert_eq!(statuses[4], RowStatus::TestPassed);
+        assert!(matches!(statuses[5], RowStatus::TestFailed(_)));
+        assert_settings_state_layout_clean(state, TEST_W, TEST_H);
+    }
+
     #[test]
     fn test_empty_servers_filtered() {
         let config = Config::default();
@@ -2004,13 +2282,7 @@ mod tests {
         let mut state = SettingsState::from_config(&config, &status);
 
         // Add an empty server entry (user clicked + Add Server but didn't fill it)
-        state.servers.push(ServerEntry {
-            label: String::new(),
-            url: String::new(),
-            secret: String::new(),
-            connected: false,
-            last_error: None,
-        });
+        state.servers.push(ServerEntry::blank());
 
         let result = state.to_config();
         assert!(result.servers.is_empty()); // Empty entries should be filtered out

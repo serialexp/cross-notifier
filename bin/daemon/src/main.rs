@@ -1346,55 +1346,6 @@ impl App {
         self.calendar = new_svc;
     }
 
-    /// Manually reconnect a single server by dropping its client handle
-    /// and spawning a fresh one. The handles vector is parallel to
-    /// `self.config.servers`, so we find the index by URL.
-    fn reconnect_server(&mut self, url: &str) {
-        let Some(idx) = self.config.servers.iter().position(|s| s.url == url) else {
-            tracing::warn!("Reconnect requested for unknown server: {}", url);
-            return;
-        };
-        let srv = self.config.servers[idx].clone();
-        info!("Manual reconnect requested for {}", srv.label);
-
-        // Mark disconnected immediately so the indicator reflects the drop.
-        // Clear any stale error — user is retrying, so don't show old failures
-        // until the new attempt produces its own.
-        let connections = self.connections.clone();
-        let url_owned = srv.url.clone();
-        self._runtime.block_on(async {
-            let mut map = connections.write().await;
-            // Manual reconnect — drop stale server-advertised calendars
-            // so the UI doesn't claim the server is still pushing them
-            // until the new ServerInfo arrives.
-            map.insert(
-                url_owned,
-                ConnectionState {
-                    connected: false,
-                    last_error: None,
-                    server_calendars: Vec::new(),
-                },
-            );
-        });
-
-        // Drop old handle (triggers shutdown oneshot, cancelling the WS task)
-        // before spawning the new one, so both aren't racing to report status.
-        let new_handle = self._runtime.block_on(async {
-            client::spawn_client(
-                srv.url.clone(),
-                srv.secret.clone(),
-                self.config.name.clone(),
-                srv.label.clone(),
-                self.event_proxy.clone(),
-            )
-        });
-        self.client_handles[idx] = new_handle;
-
-        if let Some(settings) = &self.settings {
-            settings.window.request_redraw();
-        }
-    }
-
     fn render_popup(&mut self) {
         if self.gpu.is_none()
             || self.popup_surface.is_none()
@@ -1852,8 +1803,26 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
             }
-            AppEvent::ReconnectServer { url } => {
-                self.reconnect_server(&url);
+            AppEvent::TestServer { url, secret } => {
+                let proxy = self.event_proxy.clone();
+                let client_name = self.config.name.clone();
+                self._runtime.spawn(async move {
+                    let outcome = client::test_connection(&url, &secret, &client_name).await;
+                    let _ = proxy.send_event(AppEvent::ServerTestResult {
+                        url,
+                        secret,
+                        outcome,
+                    });
+                });
+            }
+            AppEvent::ServerTestResult {
+                url,
+                secret,
+                outcome,
+            } => {
+                if let Some(settings) = &mut self.settings {
+                    settings.set_test_result(&url, &secret, outcome);
+                }
             }
             AppEvent::Quit => {
                 event_loop.exit();
