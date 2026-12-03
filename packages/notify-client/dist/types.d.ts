@@ -44,6 +44,9 @@ export interface Notification {
     actions?: Action[];
     /** If true, notification is resolved when any connected client takes action */
     exclusive?: boolean;
+    /** Keep the notification in the desktop notification center after its popup
+     * expires unseen. Defaults to true; set false for in-the-moment notices. */
+    storeOnExpire?: boolean;
 }
 /**
  * Options for the notification client.

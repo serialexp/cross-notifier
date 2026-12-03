@@ -86,7 +86,7 @@ pub enum NotificationLifecycle {
 }
 
 /// A notification to display on clients.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Notification {
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -125,9 +125,37 @@ pub struct Notification {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub max_wait: u64,
     /// Daemon-side hint: persist to notification center after the popup
-    /// auto-dismisses. Opaque to the server.
-    #[serde(default, skip_serializing_if = "is_false")]
+    /// auto-dismisses. Opaque to the server. Defaults to true; always
+    /// serialized so an explicit `false` reaches clients, which also read a
+    /// missing field as true.
+    #[serde(default = "default_true")]
     pub store_on_expire: bool,
+}
+
+impl Default for Notification {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            source: String::new(),
+            title: String::new(),
+            message: String::new(),
+            status: String::new(),
+            lifecycle: None,
+            icon_data: String::new(),
+            icon_href: String::new(),
+            icon_path: String::new(),
+            duration: 0,
+            actions: Vec::new(),
+            exclusive: false,
+            wait: 0,
+            max_wait: 0,
+            store_on_expire: true,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn is_zero_u64(n: &u64) -> bool {
@@ -238,5 +266,26 @@ mod tests {
         assert_eq!(json["lifecycle"], "ongoing");
         let decoded: Notification = serde_json::from_value(json).unwrap();
         assert_eq!(decoded.lifecycle, Some(NotificationLifecycle::Ongoing));
+    }
+
+    #[test]
+    fn store_on_expire_defaults_to_true() {
+        let decoded: Notification =
+            serde_json::from_str(r#"{"source":"test","title":"t"}"#).unwrap();
+        assert!(decoded.store_on_expire);
+        assert!(Notification::default().store_on_expire);
+    }
+
+    #[test]
+    fn store_on_expire_false_survives_a_round_trip() {
+        let n = Notification {
+            source: "test".into(),
+            store_on_expire: false,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&n).unwrap();
+        assert_eq!(json["storeOnExpire"], false);
+        let decoded: Notification = serde_json::from_value(json).unwrap();
+        assert!(!decoded.store_on_expire);
     }
 }

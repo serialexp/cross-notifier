@@ -413,6 +413,13 @@ components:
           description: |
             Total lifetime in seconds. After this, the server broadcasts
             `expired` over WebSocket and cleans up. Defaults to `wait`.
+        storeOnExpire:
+          type: boolean
+          default: true
+          description: |
+            Keep the notification in the desktop notification center after
+            its popup expires unseen. Set to `false` for notifications that
+            are only useful in the moment.
         actions:
           type: array
           items: { $ref: "#/components/schemas/Action" }

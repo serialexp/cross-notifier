@@ -405,6 +405,21 @@ mod tests {
             .with_state(state)
     }
 
+    #[test]
+    fn locally_posted_notifications_keep_store_on_expire() {
+        // POST /notify on the daemon goes through core's Notification; a
+        // body without `storeOnExpire` must still land in the center on expiry.
+        let n: cross_notifier_core::Notification =
+            serde_json::from_str(r#"{"source":"local","title":"t","duration":5}"#).unwrap();
+        assert!(core_notification_to_payload(n).store_on_expire);
+
+        let n: cross_notifier_core::Notification = serde_json::from_str(
+            r#"{"source":"local","title":"t","duration":5,"storeOnExpire":false}"#,
+        )
+        .unwrap();
+        assert!(!core_notification_to_payload(n).store_on_expire);
+    }
+
     fn make_test_payload(title: &str, message: &str) -> NotificationPayload {
         NotificationPayload {
             id: String::new(),
