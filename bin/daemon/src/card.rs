@@ -346,7 +346,7 @@ fn card_surface(theme: &Theme, hovered: bool) -> QuadStyle {
 }
 
 /// The popup drop shadow (see [`SHADOW_BLUR`]).
-fn popup_shadow(theme: &Theme) -> BoxShadow {
+pub fn popup_shadow(theme: &Theme) -> BoxShadow {
     let mut shadow = theme.chrome.toast.shadow;
     shadow.blur = SHADOW_BLUR;
     shadow.offset = [0.0, SHADOW_Y];

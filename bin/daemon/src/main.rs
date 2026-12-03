@@ -837,21 +837,26 @@ impl App {
             .primary_monitor()
             .or_else(|| event_loop.available_monitors().next());
 
-        let center_w = center::CENTER_W as u32;
+        // The window is the panel plus a transparent margin on its left, top
+        // and bottom for the drop shadow; the panel itself keeps its place:
+        // flush right, below the menu bar, clear of the dock.
+        let center_w = center::CENTER_WINDOW_W as u32;
+        let margin = f64::from(center::CENTER_MARGIN);
         let (pos_x, pos_y, height) = if let Some(mon) = &monitor {
             let size = mon.size();
             let pos = mon.position();
             let scale = mon.scale_factor();
             let phys_w = (center_w as f64 * scale) as i32;
+            let panel_h = ((size.height as f64 / scale) as u32)
+                .saturating_sub(80)
+                .min(700); // Leave room for dock (logical)
             (
                 pos.x + size.width as i32 - phys_w,
-                pos.y + (40.0 * scale) as i32, // Below menu bar on macOS
-                ((size.height as f64 / scale) as u32)
-                    .saturating_sub(80)
-                    .min(700), // Leave room for dock (logical)
+                pos.y + ((40.0 - margin) * scale) as i32, // Below menu bar on macOS
+                panel_h + (margin * 2.0) as u32,
             )
         } else {
-            (100, 100, 500)
+            (100, 100, 500 + (margin * 2.0) as u32)
         };
 
         let attrs = overlay_attributes()

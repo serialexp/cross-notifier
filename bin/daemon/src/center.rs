@@ -8,7 +8,7 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use wgpu_gameui::layout::{CrossAlign, HStack, LayoutNode, Rect as GRect};
 use wgpu_gameui::{
-    Button, DrawContext, DrawList, FocusState, IconKey, Ink, InputState, PhosphorIcon,
+    Button, CornerRadii, DrawContext, DrawList, FocusState, IconKey, Ink, InputState, PhosphorIcon,
     StyleResolver, SurfacePainter, TextSize, Theme, Tone,
 };
 
@@ -20,6 +20,12 @@ use crate::ui::UiHost;
 
 // Layout constants (matching Go daemon)
 pub const CENTER_W: f32 = 340.0;
+/// Transparent margin left of, above and below the panel, so its drop shadow
+/// has room inside the window (the right edge sits against the screen edge).
+/// Same as the popup's.
+pub const CENTER_MARGIN: f32 = card::MARGIN;
+/// Center window width: the panel plus its left margin.
+pub const CENTER_WINDOW_W: f32 = CENTER_W + CENTER_MARGIN;
 const HEADER_H: f32 = 40.0;
 const CARD_GAP: f32 = 8.0;
 const CARD_PADDING: f32 = 10.0;
@@ -99,8 +105,17 @@ impl CenterFrameState {
         }
     }
 
+    /// How far the panel is pushed right by the slide animation, in panel
+    /// space. Fully closed moves the shadow off-screen along with the panel.
+    fn slide_offset(&self) -> f32 {
+        (1.0 - self.slide_t) * CENTER_WINDOW_W
+    }
+
     /// Build the exact frame consumed by the live renderer without requiring a
     /// window or surface, making it usable by CPU layout checks and screenshots.
+    ///
+    /// Everything is drawn in panel space: the panel's top-left is the origin,
+    /// offset into the window by [`CENTER_MARGIN`].
     fn build_frame(
         &mut self,
         list: &mut DrawList,
@@ -108,14 +123,23 @@ impl CenterFrameState {
         notifications: &[StoredNotification],
     ) {
         let s = StyleResolver::new(theme);
-        let slide_offset = (1.0 - self.slide_t) * CENTER_W;
+        let slide_offset = self.slide_offset();
         let content_y = HEADER_H;
         let content_h = self.panel_h - HEADER_H;
+
+        list.push_transform();
+        list.translate(CENTER_MARGIN, CENTER_MARGIN);
 
         // The panel owns scroll content whose logical bounds exceed the visible
         // viewport, so name the aggregate without declaring the viewport as a
         // hard allocation boundary.
         list.push_debug_scope("center.panel");
+        // The popup's drop shadow, so the panel lifts off the desktop the same way.
+        list.box_shadow_outset(
+            GRect::new(slide_offset, 0.0, CENTER_W, self.panel_h),
+            CornerRadii::default(),
+            card::popup_shadow(theme),
+        );
         let bg = theme.background;
         list.quad(
             slide_offset,
@@ -177,6 +201,7 @@ impl CenterFrameState {
             }
         }
         list.pop_debug_scope();
+        list.pop_transform();
     }
 
     /// The card for a stored notification.
@@ -247,7 +272,7 @@ pub struct CenterState {
 
 impl CenterState {
     pub fn new(window: Arc<winit::window::Window>, surface: WindowSurface) -> Self {
-        let panel_h = surface.size.1 as f32;
+        let panel_h = panel_height(surface.size.1, window.scale_factor());
         let now = Instant::now();
         Self {
             window,
@@ -288,8 +313,10 @@ impl CenterState {
         self.created_at.elapsed() > std::time::Duration::from_millis(500)
     }
 
+    /// `x`/`y` are logical window coordinates; the frame works in panel space.
     pub fn on_cursor_moved(&mut self, x: f64, y: f64) {
-        self.frame.cursor_pos = (x, y);
+        let margin = f64::from(CENTER_MARGIN);
+        self.frame.cursor_pos = (x - margin, y - margin);
     }
 
     pub fn on_cursor_left(&mut self) {
@@ -302,7 +329,7 @@ impl CenterState {
     }
 
     fn clamp_scroll(&mut self) {
-        let visible_h = self.surface.size.1 as f32 - HEADER_H;
+        let visible_h = self.frame.panel_h - HEADER_H;
         let max = (self.frame.content_height - visible_h).max(0.0);
         self.frame.scroll_offset = self.frame.scroll_offset.clamp(0.0, max);
     }
@@ -310,8 +337,7 @@ impl CenterState {
     /// Returns the clicked element, if any.
     pub fn on_click(&self, _store: &SharedStore) -> Option<CenterClick> {
         let (cx, cy) = self.frame.cursor_pos;
-        let slide_offset = (1.0 - self.frame.slide_t) * CENTER_W;
-        let cx = cx as f32 - slide_offset;
+        let cx = cx as f32 - self.frame.slide_offset();
 
         // Close button (top-right)
         if self.frame.hovered_close {
@@ -398,8 +424,8 @@ impl CenterState {
             }
         }
 
-        let slide_offset = (1.0 - self.frame.slide_t) * CENTER_W;
-        self.frame.panel_h = self.surface.size.1 as f32;
+        let slide_offset = self.frame.slide_offset();
+        self.frame.panel_h = panel_height(self.surface.size.1, self.window.scale_factor());
 
         let store_guard = store.read().unwrap();
         let notifications = store_guard.list();
@@ -587,6 +613,12 @@ impl CenterFrameState {
     }
 }
 
+/// Logical height of the panel in a window whose surface is `surface_h`
+/// physical pixels tall: the window minus the top and bottom margins.
+fn panel_height(surface_h: u32, scale: f64) -> f32 {
+    (surface_h as f32 / scale as f32 - CENTER_MARGIN * 2.0).max(HEADER_H)
+}
+
 #[derive(Debug)]
 pub enum CenterClick {
     Close,
@@ -635,7 +667,12 @@ mod tests {
     use wgpu_gameui::debug::LintConfig;
     use wgpu_gameui::{DebugReport, HeadlessGpu, shared_font_system, write_png};
 
+    /// Panel height in tests; the window adds the margins around it.
     const TEST_HEIGHT: f32 = 500.0;
+
+    fn window_rect() -> GRect {
+        GRect::new(0.0, 0.0, CENTER_WINDOW_W, TEST_HEIGHT + CENTER_MARGIN * 2.0)
+    }
 
     fn stored(id: i64, message: &str, actions: &[&str]) -> StoredNotification {
         let mut payload: NotificationPayload = serde_json::from_str("{}").unwrap();
@@ -679,7 +716,7 @@ mod tests {
         assert_eq!(view.actions[0].label, TIMED_OUT_LABEL);
         assert_eq!(view.actions[0].state, Some(ActionState::Disabled));
 
-        let report = DebugReport::measured(&mut list, GRect::new(0.0, 0.0, CENTER_W, TEST_HEIGHT));
+        let report = DebugReport::measured(&mut list, window_rect());
         assert!(
             report.node("Button \"Timed out\"").is_some(),
             "{}",
@@ -727,8 +764,7 @@ mod tests {
             off_screen: false,
             ..LintConfig::default()
         };
-        let report = DebugReport::measured(&mut list, GRect::new(0.0, 0.0, CENTER_W, TEST_HEIGHT))
-            .with_lints(&lints);
+        let report = DebugReport::measured(&mut list, window_rect()).with_lints(&lints);
         report.assert_clean();
         assert_eq!(list.dropped_degenerate(), 0, "{}", report.to_text());
         (list, state)
@@ -737,7 +773,7 @@ mod tests {
     #[test]
     fn center_empty_frame_is_layout_clean() {
         let (mut list, _) = validate(&[], 0.0);
-        let report = DebugReport::measured(&mut list, GRect::new(0.0, 0.0, CENTER_W, TEST_HEIGHT));
+        let report = DebugReport::measured(&mut list, window_rect());
         assert!(report.node("center.panel").is_some());
         assert!(report.node("center.header").is_some());
     }
@@ -749,7 +785,7 @@ mod tests {
         notif.server_key = crate::server::LOCAL_SERVER_KEY.to_string();
         let notifications = [notif];
         let (mut list, _) = validate(&notifications, 0.0);
-        let report = DebugReport::measured(&mut list, GRect::new(0.0, 0.0, CENTER_W, TEST_HEIGHT));
+        let report = DebugReport::measured(&mut list, window_rect());
         let clear_all = report.node("\"Clear All\"").expect("Clear All text node");
         assert!(report.node("Button \"Clear All\"").is_some());
         assert!(report.node("IconKey X").is_some(), "{}", report.to_text());
@@ -776,7 +812,7 @@ mod tests {
         assert!(top.content_height > TEST_HEIGHT - HEADER_H);
         let (mut list, scrolled) = validate(&notifications, f32::MAX);
         assert!(scrolled.scroll_offset > 0.0);
-        let report = DebugReport::measured(&mut list, GRect::new(0.0, 0.0, CENTER_W, TEST_HEIGHT));
+        let report = DebugReport::measured(&mut list, window_rect());
         assert!(report.node("center.card.8").is_some());
     }
 
@@ -827,22 +863,44 @@ mod tests {
         let mut state = CenterFrameState::new(TEST_HEIGHT);
         state.slide_t = 1.0;
         state.build_frame(&mut list, &crate::ui::theme(), &notifications);
-        let report = DebugReport::measured(&mut list, GRect::new(0.0, 0.0, CENTER_W, TEST_HEIGHT));
+        let report = DebugReport::measured(&mut list, window_rect());
         report.assert_clean();
         let output = std::path::Path::new("target/ui-screenshots/center");
         report.write_to_dir(output).expect("write center report");
-        let pixels = gpu.capture_on(
-            &list,
-            (CENTER_W as u32, TEST_HEIGHT as u32),
-            wgpu_gameui::Srgb::TRANSPARENT,
-        );
-        write_png(
-            output.join("frame.png"),
-            &pixels,
-            (CENTER_W as u32, TEST_HEIGHT as u32),
-        )
-        .expect("write center screenshot");
+        let window = window_rect();
+        let size = (window.width as u32, window.height as u32);
+        let pixels = gpu.capture_on(&list, size, wgpu_gameui::Srgb::TRANSPARENT);
+        write_png(output.join("frame.png"), &pixels, size).expect("write center screenshot");
         println!("wrote {}", output.join("frame.png").display());
+    }
+
+    #[test]
+    fn panel_shadow_fits_inside_the_window_margin() {
+        let panel = GRect::new(CENTER_MARGIN, CENTER_MARGIN, CENTER_W, TEST_HEIGHT);
+        let ink = card::popup_shadow(&crate::ui::theme()).ink_rect(panel);
+        let window = window_rect();
+        assert!(ink.x >= 0.0 && ink.y >= 0.0, "{ink:?}");
+        assert!(ink.bottom() <= window.bottom(), "{ink:?}");
+    }
+
+    #[test]
+    fn panel_height_is_logical_and_excludes_the_margins() {
+        let window_h = TEST_HEIGHT + CENTER_MARGIN * 2.0;
+        assert_eq!(panel_height(window_h as u32, 1.0), TEST_HEIGHT);
+        assert_eq!(panel_height((window_h * 2.0) as u32, 2.0), TEST_HEIGHT);
+    }
+
+    #[test]
+    fn fully_closed_panel_slides_its_shadow_out_of_the_window() {
+        let mut state = CenterFrameState::new(TEST_HEIGHT);
+        state.slide_t = 0.0;
+        let ink = card::popup_shadow(&crate::ui::theme()).ink_rect(GRect::new(
+            CENTER_MARGIN + state.slide_offset(),
+            CENTER_MARGIN,
+            CENTER_W,
+            TEST_HEIGHT,
+        ));
+        assert!(ink.x >= window_rect().right(), "{ink:?}");
     }
 
     #[test]
