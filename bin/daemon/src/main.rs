@@ -49,6 +49,48 @@ use wgpu_gameui::{DrawList, LayerStack};
 const NOTIFICATION_W: u32 = card::POPUP_W as u32;
 const DEFAULT_PORT: u16 = 9876;
 
+/// Where the popup window's top-left corner goes on a monitor: its top-right
+/// corner. The window carries a transparent `card::MARGIN` on every side for
+/// the card shadow, so the card itself lands 26px from the right edge and 40px
+/// from the top (below the macOS menu bar). Positions and sizes are physical
+/// pixels; the offsets are logical and scaled by `scale`.
+fn popup_origin(monitor_pos: (i32, i32), monitor_size: (u32, u32), scale: f64) -> (i32, i32) {
+    let phys_w = (NOTIFICATION_W as f64 * scale) as i32;
+    let edge_x = 26.0 - card::MARGIN as f64;
+    let edge_y = 40.0 - card::MARGIN as f64;
+    (
+        monitor_pos.0 + monitor_size.0 as i32 - phys_w - (edge_x * scale) as i32,
+        monitor_pos.1 + (edge_y * scale) as i32,
+    )
+}
+
+fn monitor_popup_origin(monitor: &winit::monitor::MonitorHandle) -> (i32, i32) {
+    let pos = monitor.position();
+    let size = monitor.size();
+    popup_origin(
+        (pos.x, pos.y),
+        (size.width, size.height),
+        monitor.scale_factor(),
+    )
+}
+
+/// Move the popup window to the top-right of the main display. Called every
+/// time the popup is shown, not just at creation: when displays change (a
+/// monitor plugged in or out, a resolution change), macOS moves the window to
+/// keep it on screen, and it would otherwise stay wherever it was put.
+fn place_popup(window: &Window) {
+    let Some(monitor) = window
+        .primary_monitor()
+        .or_else(|| window.current_monitor())
+    else {
+        return;
+    };
+    let (x, y) = monitor_popup_origin(&monitor);
+    if window.outer_position().ok() != Some(PhysicalPosition::new(x, y)) {
+        window.set_outer_position(PhysicalPosition::new(x, y));
+    }
+}
+
 /// Smoothstep easing for the popup's hover-expand animation.
 fn ease(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
@@ -281,29 +323,10 @@ impl App {
     }
 
     fn create_notification_window(&self, event_loop: &ActiveEventLoop) -> Arc<Window> {
-        // Get primary monitor work area for positioning
         let monitor = event_loop
             .primary_monitor()
             .or_else(|| event_loop.available_monitors().next());
-
-        let (pos_x, pos_y) = if let Some(mon) = &monitor {
-            let size = mon.size();
-            let pos = mon.position();
-            let scale = mon.scale_factor();
-            let phys_w = (NOTIFICATION_W as f64 * scale) as i32;
-            // Top-right corner. The window carries a transparent
-            // `card::MARGIN` on every side for the card shadow, so the card
-            // itself lands 26px from the right edge and 40px from the top
-            // (below the macOS menu bar).
-            let edge_x = 26.0 - card::MARGIN as f64;
-            let edge_y = 40.0 - card::MARGIN as f64;
-            (
-                pos.x + size.width as i32 - phys_w - (edge_x * scale) as i32,
-                pos.y + (edge_y * scale) as i32,
-            )
-        } else {
-            (100, 100)
-        };
+        let (pos_x, pos_y) = monitor.as_ref().map_or((100, 100), monitor_popup_origin);
 
         let attrs = WindowAttributes::default()
             .with_title("cross-notifier")
@@ -326,6 +349,7 @@ impl App {
 
     fn show_popup_surface(&self) {
         if let Some(window) = &self.window {
+            place_popup(window);
             window.set_visible(true);
             window.request_redraw();
         }
@@ -534,10 +558,8 @@ impl App {
         self.update_tray_icon();
 
         // Show for either popup cards or the ongoing-center indicator.
-        if let Some(window) = &self.window
-            && (!self.queue.is_empty() || self.store.read().unwrap().ongoing_count() > 0)
-        {
-            window.set_visible(true);
+        if !self.queue.is_empty() || self.store.read().unwrap().ongoing_count() > 0 {
+            self.show_popup_surface();
         }
     }
 
@@ -1906,4 +1928,32 @@ fn main() -> anyhow::Result<()> {
     event_loop.run_app(&mut app)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popup_sits_in_the_top_right_of_the_monitor() {
+        let (x, y) = popup_origin((0, 0), (3440, 1440), 1.0);
+        let right_gap = 3440 - (x + NOTIFICATION_W as i32);
+        assert_eq!(right_gap, (26.0 - card::MARGIN as f64) as i32);
+        assert_eq!(y, (40.0 - card::MARGIN as f64) as i32);
+    }
+
+    #[test]
+    fn popup_origin_scales_with_the_monitor() {
+        let (x, y) = popup_origin((0, 0), (3456, 2234), 2.0);
+        let right_gap = 3456 - (x + NOTIFICATION_W as i32 * 2);
+        assert_eq!(right_gap, ((26.0 - card::MARGIN as f64) * 2.0) as i32);
+        assert_eq!(y, ((40.0 - card::MARGIN as f64) * 2.0) as i32);
+    }
+
+    #[test]
+    fn popup_origin_follows_a_monitor_that_is_not_at_the_origin() {
+        let base = popup_origin((0, 0), (1920, 1080), 1.0);
+        let moved = popup_origin((-1920, 300), (1920, 1080), 1.0);
+        assert_eq!(moved, (base.0 - 1920, base.1 + 300));
+    }
 }
