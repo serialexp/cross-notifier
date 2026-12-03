@@ -1214,8 +1214,12 @@ impl App {
         );
 
         self.settings = Some(settings);
-        // Paint the first frame (don't rely on the platform's initial expose).
         if let Some(settings) = &self.settings {
+            // Bring it to the front. cross-notifier is a menu-bar app, so it
+            // usually isn't the active app; without this the new window
+            // opens behind whatever the user is working in.
+            settings.window.focus_window();
+            // Paint the first frame (don't rely on the platform's initial expose).
             settings.window.request_redraw();
         }
         info!("Settings window opened");
