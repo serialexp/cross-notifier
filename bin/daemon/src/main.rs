@@ -78,6 +78,20 @@ fn monitor_popup_origin(monitor: &winit::monitor::MonitorHandle) -> (i32, i32) {
 /// time the popup is shown, not just at creation: when displays change (a
 /// monitor plugged in or out, a resolution change), macOS moves the window to
 /// keep it on screen, and it would otherwise stay wherever it was put.
+/// Base attributes for the borderless, transparent overlay windows (popup and
+/// center). They draw their own surface and shadow, so the system window
+/// shadow is turned off: on macOS it outlines the window's opaque pixels, and
+/// since macOS 26 it adds a glass rim around them.
+fn overlay_attributes() -> WindowAttributes {
+    let attrs = WindowAttributes::default();
+    #[cfg(target_os = "macos")]
+    let attrs = {
+        use winit::platform::macos::WindowAttributesExtMacOS;
+        attrs.with_has_shadow(false)
+    };
+    attrs
+}
+
 fn place_popup(window: &Window) {
     let Some(monitor) = window
         .primary_monitor()
@@ -328,7 +342,7 @@ impl App {
             .or_else(|| event_loop.available_monitors().next());
         let (pos_x, pos_y) = monitor.as_ref().map_or((100, 100), monitor_popup_origin);
 
-        let attrs = WindowAttributes::default()
+        let attrs = overlay_attributes()
             .with_title("cross-notifier")
             .with_inner_size(LogicalSize::new(NOTIFICATION_W, 120))
             .with_position(PhysicalPosition::new(pos_x, pos_y))
@@ -840,7 +854,7 @@ impl App {
             (100, 100, 500)
         };
 
-        let attrs = WindowAttributes::default()
+        let attrs = overlay_attributes()
             .with_title("Notifications")
             .with_inner_size(LogicalSize::new(center_w, height))
             .with_position(PhysicalPosition::new(pos_x, pos_y))
