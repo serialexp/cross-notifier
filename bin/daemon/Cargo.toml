@@ -19,7 +19,7 @@ bytemuck = { version = "1", features = ["derive"] }
 
 # Immediate-mode UI (custom wgpu renderer) — shared with other serialexp projects.
 # 0.7.0 is not on crates.io; pinned to its release tag on gothab.
-wgpu-gameui = { git = "https://gothab.io/serialexp/wgpu-gameui.git", tag = "v0.7.0" }
+wgpu-gameui = { git = "https://gothab.io/serialexp/wgpu-gameui.git", tag = "v0.7.1" }
 
 # Async runtime & networking
 tokio = { version = "1", features = ["full"] }

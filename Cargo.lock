@@ -6412,8 +6412,8 @@ dependencies = [
 
 [[package]]
 name = "wgpu-gameui"
-version = "0.7.0"
-source = "git+https://gothab.io/serialexp/wgpu-gameui.git?tag=v0.7.0#25aa8433c9fc16941085fb0c158fcc4abd3c1b79"
+version = "0.7.1"
+source = "git+https://gothab.io/serialexp/wgpu-gameui.git?tag=v0.7.1#1f4354a6fd96717110b7b1d3586b12fa2f556a11"
 dependencies = [
  "bytemuck",
  "cosmic-text",

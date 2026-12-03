@@ -23,11 +23,3 @@ so `DebugReport` flags every toast as `dropped_degenerate`. The daemon's
 cards no longer use that chrome (they paint their own surface with no
 structural lines), but the fix still belongs in gameui: skip
 `thickness <= 0` lines inside `SurfacePainter` (or use `Option` slots).
-
-## wgpu-gameui: line clamp with an ellipsis
-
-The redesign clamps a collapsed card body to two lines ending in "…"
-(`-webkit-line-clamp: 2`). gameui's `TextBlock` only ellipsizes a single
-line, so `card.rs` clips the wrapped body to two lines with no "…". Add a
-`with_max_lines(n)` (wrap, then ellipsize the last kept line) to
-`TextBlock` and use it for the collapsed body.

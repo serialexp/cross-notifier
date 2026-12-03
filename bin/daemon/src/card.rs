@@ -59,8 +59,9 @@ const BODY_LEADING: f32 = 1.45;
 const META_LEADING: f32 = 1.3;
 /// The metadata line's mono size.
 const META_SIZE: f32 = 9.5;
-/// Body lines shown while a card is collapsed.
-const COLLAPSED_LINES: f32 = 2.0;
+/// Body lines shown while a card is collapsed; a longer body ends the last
+/// one in an ellipsis.
+const COLLAPSED_LINES: u32 = 2;
 /// Space between the server icon and the metadata text.
 const META_ICON_GAP: f32 = 4.0;
 /// The ghost × key: its face size and its inset from the card's corner.
@@ -383,7 +384,7 @@ impl Layout {
     }
 
     fn overflows(&self) -> bool {
-        self.has_body && self.body_lines > COLLAPSED_LINES
+        self.has_body && self.body_lines > COLLAPSED_LINES as f32
     }
 
     /// Visible body height at reveal `expand_t`.
@@ -391,7 +392,7 @@ impl Layout {
         if !self.has_body {
             return 0.0;
         }
-        let collapsed = self.body_lines.min(COLLAPSED_LINES);
+        let collapsed = self.body_lines.min(COLLAPSED_LINES as f32);
         let lines = collapsed + (self.body_lines - collapsed) * expand_t.clamp(0.0, 1.0);
         (lines * self.body_line_h).min(self.body_full_h)
     }
@@ -727,15 +728,18 @@ pub fn draw_card(list: &mut DrawList, theme: &Theme, view: &CardView, paint: Car
             if layout.has_body {
                 y += TEXT_GAP;
                 // One wrapped block, clipped to the animated reveal height.
+                // Collapsed, it shows its first lines and ends in an
+                // ellipsis when there is more; once it starts to expand the
+                // whole text is laid out and the clip reveals it.
                 let body_h = layout.body_h(paint.expand_t);
+                let body = body_block(&s, view.message, layout.text_x, y, layout.text_w);
+                let body = if paint.expand_t <= 0.0 {
+                    body.with_max_lines(COLLAPSED_LINES)
+                } else {
+                    body
+                };
                 list.push_clip_viewport(Rect::new(layout.text_x, y, layout.text_w, body_h));
-                list.text(body_block(
-                    &s,
-                    view.message,
-                    layout.text_x,
-                    y,
-                    layout.text_w,
-                ));
+                list.text(body);
                 list.pop_clip();
                 y += body_h;
             }
@@ -1309,6 +1313,42 @@ mod tests {
     }
 
     #[test]
+    fn a_collapsed_body_ends_in_an_ellipsis_and_an_expanding_one_shows_it_all() {
+        let theme = Theme::forge();
+        let long = notification(1, &"word ".repeat(80), &[]);
+        let view = CardView::popup(&long);
+        for (expand_t, lines) in [(0.0, Some(COLLAPSED_LINES)), (0.5, None), (1.0, None)] {
+            let mut list = DrawList::with_font_system(shared_font_system());
+            let h = card_height(&mut list, &theme, &view, CARD_W, expand_t);
+            draw_card(
+                &mut list,
+                &theme,
+                &view,
+                CardPaint {
+                    rect: Rect::new(0.0, 0.0, CARD_W, h),
+                    expand_t,
+                    hovered: false,
+                    controls: None,
+                    behind: false,
+                },
+            );
+            let body = list
+                .texts
+                .iter()
+                .find(|block| block.content.as_str() == view.message)
+                .expect("the body is drawn")
+                .clone();
+            assert_eq!(body.max_lines, lines, "at {expand_t}");
+            let drawn = list.measure_block(&body).1;
+            let line_h = body.line_height;
+            match lines {
+                Some(n) => assert!((drawn - line_h * n as f32).abs() < 0.5, "{drawn}"),
+                None => assert!(drawn > line_h * COLLAPSED_LINES as f32, "{drawn}"),
+            }
+        }
+    }
+
+    #[test]
     fn meta_line_names_the_server_only_for_remote_notifications() {
         assert!(via_server("wss://home/ws", "home"));
         assert!(!via_server(LOCAL_SERVER_KEY, LOCAL_SERVER_LABEL));
@@ -1427,5 +1467,23 @@ mod tests {
         wgpu_gameui::write_png(output.join("frame.png"), &pixels, size)
             .expect("write popup screenshot");
         println!("wrote {}", output.join("frame.png").display());
+
+        // Collapsed and not hovered: the front body is clamped to its first
+        // lines and ends in an ellipsis.
+        let height = build_popup_frame(
+            &mut layers,
+            &theme,
+            &notifications,
+            2,
+            false,
+            0.0,
+            1.0,
+            (-1.0, -1.0),
+        );
+        let size = (FRAME_W as u32, height.ceil() as u32);
+        let pixels = gpu.capture_layers(&layers, size, wgpu_gameui::Srgb::TRANSPARENT);
+        wgpu_gameui::write_png(output.join("collapsed.png"), &pixels, size)
+            .expect("write collapsed popup screenshot");
+        println!("wrote {}", output.join("collapsed.png").display());
     }
 }
