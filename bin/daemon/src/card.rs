@@ -207,7 +207,7 @@ impl Layout {
         let has_icon = view.icon_key.is_some();
         let icon_space = if has_icon { ICON_DRAW + GAP } else { 0.0 };
         let close_space = if view.closable {
-            GAP + close_key().outer_size(s)[0]
+            GAP + close_key(s).outer_size(s)[0]
         } else {
             0.0
         };
@@ -310,8 +310,8 @@ fn meta_icon_side(s: &StyleResolver) -> f32 {
     s.text_size(TextSize::Meta)
 }
 
-fn close_key() -> IconKey {
-    IconKey::new(PhosphorIcon::X, IconKey::HEADER).tone(Tone::Ghost)
+fn close_key(s: &StyleResolver) -> IconKey {
+    IconKey::new(PhosphorIcon::X, IconKey::header_size(s)).tone(Tone::Ghost)
 }
 
 fn action_button(action: &CardAction) -> Button {
@@ -441,7 +441,7 @@ pub fn close_rect(theme: &Theme, view: &CardView, rect: Rect) -> Option<Rect> {
         return None;
     }
     let s = StyleResolver::new(theme);
-    let [w, h] = close_key().outer_size(&s);
+    let [w, h] = close_key(&s).outer_size(&s);
     Some(Rect::new(rect.right() - PAD_X - w, rect.y + PAD_Y, w, h))
 }
 
@@ -538,7 +538,7 @@ pub fn draw_card(list: &mut DrawList, theme: &Theme, view: &CardView, paint: Car
         action_button(action).draw(r, &mut ctx);
     }
     if let Some(r) = close {
-        close_key().draw(r, &mut ctx);
+        close_key(&StyleResolver::new(theme)).draw(r, &mut ctx);
     }
 }
 

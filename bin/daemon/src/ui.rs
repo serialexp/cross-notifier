@@ -160,14 +160,7 @@ fn present(
     clear: [f32; 4],
     frame: Frame<'_>,
 ) -> Option<RenderStats> {
-    let output = match surface.surface.get_current_texture() {
-        Ok(t) => t,
-        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => return None,
-        Err(e) => {
-            tracing::error!("Surface error: {e}");
-            return None;
-        }
-    };
+    let output = acquire_texture(gpu, surface)?;
     let view = output
         .texture
         .create_view(&wgpu::TextureViewDescriptor::default());
@@ -189,10 +182,12 @@ fn present(
                     load: wgpu::LoadOp::Clear(host.renderer.clear_color(clear).color()),
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
     }
 
@@ -218,8 +213,36 @@ fn present(
     };
 
     gpu.queue.submit(std::iter::once(encoder.finish()));
-    output.present();
+    gpu.queue.present(output);
     Some(stats)
+}
+
+/// Get the next frame to draw into. An outdated configuration (the window
+/// changed under us) is fixed by reconfiguring and trying once more; a
+/// suboptimal frame is still drawn (the window's resize handler reconfigures
+/// it). A busy, hidden or lost surface skips the frame: the window's next
+/// resize or redraw tries again.
+fn acquire_texture(gpu: &GpuContext, surface: &WindowSurface) -> Option<wgpu::SurfaceTexture> {
+    use wgpu::CurrentSurfaceTexture as T;
+    let mut reconfigured = false;
+    loop {
+        match surface.surface.get_current_texture() {
+            T::Success(t) | T::Suboptimal(t) => return Some(t),
+            T::Outdated if !reconfigured => {
+                surface.surface.configure(&gpu.device, &surface.config);
+                reconfigured = true;
+            }
+            T::Outdated | T::Timeout | T::Occluded => return None,
+            T::Lost => {
+                tracing::warn!("Surface lost; skipping frame");
+                return None;
+            }
+            T::Validation => {
+                tracing::error!("Surface validation error while acquiring a frame");
+                return None;
+            }
+        }
+    }
 }
 
 /// Convert a winit physical cursor position to logical pixels, matching the

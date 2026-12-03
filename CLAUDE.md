@@ -70,8 +70,9 @@ packages/notify-client — TypeScript client SDK
 - `wgpu` — GPU rendering
 - `wgpu-gameui` — shared immediate-mode UI library (render-only `DrawList` +
   `UiRenderer` with its own glyph/image atlas). Drives ALL three windows: popup
-  toasts, notification center, and the settings form. Path dep on
-  `../../serialexp/wgpu-gameui`; wgpu/winit versions match it exactly.
+  toasts, notification center, and the settings form. Git dep pinned to a
+  release tag on gothab (`serialexp/wgpu-gameui`, not on crates.io); wgpu/winit
+  versions must match it exactly.
 - `tray-icon` + `muda` — system tray (requires GTK on Linux)
 - `axum` — local HTTP server (`:9876/notify`, `/center` endpoints)
 - `tokio-tungstenite` — WebSocket client (per-server reconnecting, Bearer auth)

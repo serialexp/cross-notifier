@@ -1595,8 +1595,11 @@ impl ApplicationHandler<AppEvent> for App {
         }
 
         let window = self.create_notification_window(event_loop);
-        let (gpu, popup_surface) =
-            pollster::block_on(GpuContext::new(window.clone())).expect("Failed to initialize GPU");
+        let (gpu, popup_surface) = pollster::block_on(GpuContext::new(
+            event_loop.owned_display_handle(),
+            window.clone(),
+        ))
+        .expect("Failed to initialize GPU");
 
         // One shared gameui host serves all windows (all surfaces share the
         // format picked once in GpuContext::new), plus persistent command buffers

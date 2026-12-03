@@ -13,12 +13,13 @@ cross-notifier-calendar = { path = "../../crates/calendar" }
 
 # Windowing & rendering
 winit = "0.30"
-wgpu = "24"
+wgpu = "30"
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 
 # Immediate-mode UI (custom wgpu renderer) — shared with other serialexp projects.
-wgpu-gameui = "0.6.0"
+# 0.7.0 is not on crates.io; pinned to its release tag on gothab.
+wgpu-gameui = { git = "https://gothab.io/serialexp/wgpu-gameui.git", tag = "v0.7.0" }
 
 # Async runtime & networking
 tokio = { version = "1", features = ["full"] }

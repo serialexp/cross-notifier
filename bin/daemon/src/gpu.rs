@@ -2,6 +2,7 @@
 // Split into shared GpuContext (device, queue) and per-window WindowSurface.
 
 use std::sync::Arc;
+use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
 /// Shared GPU context — device and queue usable across all windows.
@@ -22,16 +23,20 @@ pub struct WindowSurface {
 }
 
 impl GpuContext {
-    /// Create GPU context and initial window surface.
-    pub async fn new(window: Arc<Window>) -> anyhow::Result<(Self, WindowSurface)> {
+    /// Create GPU context and initial window surface. `display` is the event
+    /// loop's display connection, which some backends (GL on Wayland/X11) need
+    /// at instance creation.
+    pub async fn new(
+        display: OwnedDisplayHandle,
+        window: Arc<Window>,
+    ) -> anyhow::Result<(Self, WindowSurface)> {
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
 
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            ..Default::default()
-        });
+        let mut desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
+        desc.backends = wgpu::Backends::all();
+        let instance = wgpu::Instance::new(desc);
 
         let surface = instance.create_surface(window)?;
 
@@ -40,20 +45,18 @@ impl GpuContext {
                 power_preference: wgpu::PowerPreference::LowPower,
                 compatible_surface: Some(&surface),
                 force_fallback_adapter: false,
+                apply_limit_buckets: false,
             })
             .await
-            .ok_or_else(|| anyhow::anyhow!("No suitable GPU adapter found"))?;
+            .map_err(|e| anyhow::anyhow!("No suitable GPU adapter found: {e}"))?;
 
         tracing::info!("GPU adapter: {:?}", adapter.get_info().name);
 
         let (device, queue) = adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("cross-notifier"),
-                    ..Default::default()
-                },
-                None,
-            )
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("cross-notifier"),
+                ..Default::default()
+            })
             .await?;
 
         let surface_caps = surface.get_capabilities(&adapter);
@@ -82,6 +85,7 @@ impl GpuContext {
             alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
+            color_space: wgpu::SurfaceColorSpace::Auto,
         };
         surface.configure(&device, &config);
 
@@ -124,8 +128,9 @@ impl GpuContext {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         });
-        let alpha_mode = if let Some(adapter) = pollster::block_on(adapter) {
+        let alpha_mode = if let Ok(adapter) = pollster::block_on(adapter) {
             let caps = surface.get_capabilities(&adapter);
             pick_alpha_mode(&caps)
         } else {
@@ -141,6 +146,7 @@ impl GpuContext {
             alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
+            color_space: wgpu::SurfaceColorSpace::Auto,
         };
         surface.configure(&self.device, &config);
 
