@@ -31,6 +31,7 @@ const TRAY_NOTIFICATION_LIGHT: &[u8] = include_bytes!("../../../tray-notificatio
 const TRAY_DARK: &[u8] = include_bytes!("../../../tray-dark@2x.png");
 const TRAY_NOTIFICATION_DARK: &[u8] = include_bytes!("../../../tray-notification-dark@2x.png");
 
+const MENU_STATUS: &str = "status";
 const MENU_NOTIFICATIONS: &str = "notifications";
 const MENU_SETTINGS: &str = "settings";
 const MENU_QUIT: &str = "quit";
@@ -62,21 +63,55 @@ fn icon_bytes(variant: theme::Variant, has_notifications: bool) -> &'static [u8]
     }
 }
 
-fn build_menu() -> (Menu, MenuItem) {
+/// Text of the menu's first line: how many configured servers are connected.
+fn connection_label(connected: usize, total: usize) -> String {
+    match total {
+        0 => "No servers configured".to_string(),
+        1 => format!("Connected to {connected} of 1 server"),
+        _ => format!("Connected to {connected} of {total} servers"),
+    }
+}
+
+/// The menu items whose text changes at runtime.
+struct MenuItems {
+    status: MenuItem,
+    notifications: MenuItem,
+}
+
+fn build_menu() -> (Menu, MenuItems) {
     let menu = Menu::new();
+    // Disabled, so it reads as a plain status line rather than an action.
+    let status_item = MenuItem::with_id(MENU_STATUS, connection_label(0, 0), false, None);
+    let separator0 = PredefinedMenuItem::separator();
     let notifications_item = MenuItem::with_id(MENU_NOTIFICATIONS, "Notifications", true, None);
     let separator1 = PredefinedMenuItem::separator();
     let settings_item = MenuItem::with_id(MENU_SETTINGS, "Settings...", true, None);
     let separator2 = PredefinedMenuItem::separator();
     let quit_item = MenuItem::with_id(MENU_QUIT, "Quit cross-notifier", true, None);
 
+    menu.append(&status_item).unwrap();
+    menu.append(&separator0).unwrap();
     menu.append(&notifications_item).unwrap();
     menu.append(&separator1).unwrap();
     menu.append(&settings_item).unwrap();
     menu.append(&separator2).unwrap();
     menu.append(&quit_item).unwrap();
 
-    (menu, notifications_item)
+    (
+        menu,
+        MenuItems {
+            status: status_item,
+            notifications: notifications_item,
+        },
+    )
+}
+
+fn notifications_label(count: usize) -> String {
+    if count == 0 {
+        "Notifications".to_string()
+    } else {
+        format!("Notifications ({})", count)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -90,7 +125,7 @@ mod platform {
 
     pub struct TrayState {
         tray: TrayIcon,
-        notifications_item: MenuItem,
+        items: MenuItems,
         style: Cell<TrayIconStyle>,
         has_notifications: Cell<bool>,
         current_variant: Cell<theme::Variant>,
@@ -100,7 +135,7 @@ mod platform {
         pub fn new(style: TrayIconStyle) -> Self {
             let variant = resolve_variant(style);
             let icon = load_icon(icon_bytes(variant, false));
-            let (menu, notifications_item) = build_menu();
+            let (menu, items) = build_menu();
 
             let tray = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
@@ -120,7 +155,7 @@ mod platform {
 
             Self {
                 tray,
-                notifications_item,
+                items,
                 style: Cell::new(style),
                 has_notifications: Cell::new(false),
                 current_variant: Cell::new(variant),
@@ -143,12 +178,15 @@ mod platform {
         }
 
         pub fn set_notification_count(&self, count: usize) {
-            let label = if count == 0 {
-                "Notifications".to_string()
-            } else {
-                format!("Notifications ({})", count)
-            };
-            self.notifications_item.set_text(label);
+            self.items
+                .notifications
+                .set_text(notifications_label(count));
+        }
+
+        pub fn set_connection_count(&self, connected: usize, total: usize) {
+            self.items
+                .status
+                .set_text(connection_label(connected, total));
         }
 
         pub fn set_theme_override(&self, style: TrayIconStyle) {
@@ -173,6 +211,7 @@ mod platform {
     enum TrayCommand {
         HasNotifications(bool),
         NotificationCount(usize),
+        ConnectionCount { connected: usize, total: usize },
         ThemeOverride(TrayIconStyle),
     }
 
@@ -195,7 +234,7 @@ mod platform {
 
                     let initial_variant = resolve_variant(style);
                     let icon = load_icon(icon_bytes(initial_variant, false));
-                    let (menu, notifications_item) = build_menu();
+                    let (menu, items) = build_menu();
 
                     let tray = TrayIconBuilder::new()
                         .with_menu(Box::new(menu))
@@ -260,12 +299,10 @@ mod platform {
                                     }
                                 }
                                 TrayCommand::NotificationCount(count) => {
-                                    let label = if count == 0 {
-                                        "Notifications".to_string()
-                                    } else {
-                                        format!("Notifications ({})", count)
-                                    };
-                                    notifications_item.set_text(label);
+                                    items.notifications.set_text(notifications_label(count));
+                                }
+                                TrayCommand::ConnectionCount { connected, total } => {
+                                    items.status.set_text(connection_label(connected, total));
                                 }
                                 TrayCommand::ThemeOverride(style) => {
                                     tracing::info!(
@@ -337,6 +374,14 @@ mod platform {
                 .send(TrayCommand::NotificationCount(count));
         }
 
+        pub fn set_connection_count(&self, connected: usize, total: usize) {
+            let _ = self
+                .tx
+                .lock()
+                .unwrap()
+                .send(TrayCommand::ConnectionCount { connected, total });
+        }
+
         pub fn set_theme_override(&self, style: TrayIconStyle) {
             let _ = self
                 .tx
@@ -365,4 +410,23 @@ pub fn setup_event_handlers(proxy: &EventLoopProxy<AppEvent>) {
         }
         _ => {}
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_label_counts_configured_servers() {
+        assert_eq!(connection_label(0, 0), "No servers configured");
+        assert_eq!(connection_label(0, 1), "Connected to 0 of 1 server");
+        assert_eq!(connection_label(1, 1), "Connected to 1 of 1 server");
+        assert_eq!(connection_label(1, 3), "Connected to 1 of 3 servers");
+    }
+
+    #[test]
+    fn notifications_label_shows_the_count_when_there_is_one() {
+        assert_eq!(notifications_label(0), "Notifications");
+        assert_eq!(notifications_label(4), "Notifications (4)");
+    }
 }

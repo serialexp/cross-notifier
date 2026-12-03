@@ -382,6 +382,19 @@ impl App {
         }
     }
 
+    /// Refresh the tray's "Connected to N of M servers" line. Counts only
+    /// configured servers, so map entries left behind by servers removed in
+    /// Settings don't inflate it.
+    fn update_tray_connections(&self) {
+        let Some(tray) = &self.tray else { return };
+        let connections = self.connections.clone();
+        let connected = self._runtime.block_on(async {
+            let map = connections.read().await;
+            connected_server_count(&self.config.servers, &map)
+        });
+        tray.set_connection_count(connected, self.config.servers.len());
+    }
+
     fn handle_notification(
         &mut self,
         server_key: String,
@@ -1308,6 +1321,7 @@ impl App {
             }
 
             info!("Reconnected {} servers", self.config.servers.len());
+            self.update_tray_connections();
         }
     }
 
@@ -1552,10 +1566,22 @@ async fn send_http_action(
     }
 }
 
+/// How many of `servers` currently have a live connection.
+fn connected_server_count(
+    servers: &[config::Server],
+    connections: &HashMap<String, ConnectionState>,
+) -> usize {
+    servers
+        .iter()
+        .filter(|s| connections.get(&s.url).is_some_and(|c| c.connected))
+        .count()
+}
+
 impl ApplicationHandler<AppEvent> for App {
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
         if cause == StartCause::Init && self.tray.is_none() {
             self.tray = Some(TrayState::new(self.config.tray_icon_style));
+            self.update_tray_connections();
         }
     }
 
@@ -1645,6 +1671,7 @@ impl ApplicationHandler<AppEvent> for App {
                     "disconnected"
                 };
                 info!("{} {}", server_url, status);
+                self.update_tray_connections();
                 // Nudge the settings window to repaint so its indicator reflects the new status.
                 if let Some(settings) = &self.settings {
                     settings.window.request_redraw();
@@ -1950,6 +1977,31 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connected_count_only_counts_configured_servers_that_are_up() {
+        let server = |url: &str| config::Server {
+            label: String::new(),
+            url: url.to_string(),
+            secret: String::new(),
+        };
+        let state = |connected| ConnectionState {
+            connected,
+            ..Default::default()
+        };
+        let servers = [
+            server("ws://a/ws"),
+            server("ws://b/ws"),
+            server("ws://c/ws"),
+        ];
+        let mut map = HashMap::new();
+        map.insert("ws://a/ws".to_string(), state(true));
+        map.insert("ws://b/ws".to_string(), state(false));
+        // c has never reported; a removed server is still in the map.
+        map.insert("ws://removed/ws".to_string(), state(true));
+        assert_eq!(connected_server_count(&servers, &map), 1);
+        assert_eq!(connected_server_count(&[], &map), 0);
+    }
 
     #[test]
     fn popup_sits_in_the_top_right_of_the_monitor() {
