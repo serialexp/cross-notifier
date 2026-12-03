@@ -967,6 +967,10 @@ impl App {
                 Some(n) => n,
                 None => return,
             };
+            // The server closed the response window; the actions are gone.
+            if notif.timed_out {
+                return;
+            }
             let action = match notif.payload.actions.get(action_idx) {
                 Some(a) => a.clone(),
                 None => return,
@@ -1748,9 +1752,15 @@ impl ApplicationHandler<AppEvent> for App {
                 expired,
             } => {
                 info!("Notification {} expired", expired.notification_id);
-                // TODO: keep card visible and swap action buttons for a
-                // disabled "Timed out" pill. For now we dismiss so stale
-                // buttons don't remain live. See TODO.md.
+                // A copy already in the center (its popup timed out first)
+                // keeps its place but loses its now-dead actions.
+                let mut store_changed = self
+                    .store
+                    .write()
+                    .unwrap()
+                    .mark_timed_out(&server_key, &expired.notification_id);
+                // TODO: keep the popup visible with a disabled "Timed out"
+                // pill instead of dismissing it. See TODO.md.
                 if let Some(notification) = self
                     .queue
                     .remove_by_key(&server_key, &expired.notification_id)
@@ -1758,10 +1768,29 @@ impl ApplicationHandler<AppEvent> for App {
                     if let Some(ui) = self.ui.as_mut() {
                         ui.unregister_image(&format!("popup-{}", notification.id));
                     }
+                    // Missed while on screen: keep it in the center, like a
+                    // popup that expires on its own.
+                    if !store_changed
+                        && notification.payload.store_on_expire
+                        && notification.payload.lifecycle.is_none()
+                    {
+                        self.store.write().unwrap().add_timed_out(
+                            notification.payload,
+                            notification.server_key,
+                            notification.server_label,
+                        );
+                        store_changed = true;
+                    }
                     if !self.queue.is_empty() {
                         self.dismiss_anim_start = Some(Instant::now());
                     }
                     self.needs_redraw = true;
+                }
+                if store_changed {
+                    self.update_tray_icon();
+                    if let Some(center) = &self.center {
+                        center.window.request_redraw();
+                    }
                 }
             }
             AppEvent::IconLoaded {

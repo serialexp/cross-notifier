@@ -33,6 +33,9 @@ const HEADER_BUTTON_GAP: f32 = 8.0;
 /// surfaces) read as raised above it.
 const PANEL_ALPHA: f32 = 0.95;
 
+/// Caption of the disabled pill that replaces a timed-out card's actions.
+const TIMED_OUT_LABEL: &str = "Timed out";
+
 fn close_key() -> IconKey {
     IconKey::new(PhosphorIcon::X, IconKey::TOOLBAR).tone(Tone::Ghost)
 }
@@ -187,20 +190,29 @@ impl CenterFrameState {
                 .icon_ids
                 .contains(&notif.id)
                 .then(|| icon_key(notif.id)),
-            // The center only tracks per-action failure; everything else is idle.
-            actions: notif
-                .payload
-                .actions
-                .iter()
-                .enumerate()
-                .map(|(i, action)| CardAction {
-                    label: &action.label,
-                    state: notif
-                        .errored_actions
-                        .contains(&i)
-                        .then_some(ActionState::Error),
-                })
-                .collect(),
+            actions: if notif.timed_out && !notif.payload.actions.is_empty() {
+                // The response window closed: the actions can no longer be
+                // taken, so one disabled pill says why they are gone.
+                vec![CardAction {
+                    label: TIMED_OUT_LABEL,
+                    state: Some(ActionState::Disabled),
+                }]
+            } else {
+                // The center only tracks per-action failure; everything else is idle.
+                notif
+                    .payload
+                    .actions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, action)| CardAction {
+                        label: &action.label,
+                        state: notif
+                            .errored_actions
+                            .contains(&i)
+                            .then_some(ActionState::Error),
+                    })
+                    .collect()
+            },
             closable: false,
         }
     }
@@ -465,6 +477,10 @@ impl CenterFrameState {
             let rect = GRect::new(CARD_PADDING, y, CARD_W, card_h);
             if rect.contains(cx, cy) {
                 self.hovered_card_id = Some(notif.id);
+                if notif.timed_out {
+                    // The pill stands in for the actions; it isn't one of them.
+                    return;
+                }
                 self.hovered_action = card::action_rects(list, theme, &view, rect)
                     .iter()
                     .position(|r| r.contains(cx, cy))
@@ -648,8 +664,57 @@ mod tests {
             ongoing: false,
             last_notified_at: None,
             created_at: Utc::now(),
+            timed_out: false,
             errored_actions: Default::default(),
         }
+    }
+
+    #[test]
+    fn timed_out_card_shows_a_disabled_pill_that_cannot_be_clicked() {
+        let mut notif = stored(1, "Approve the deploy?", &["Approve", "Reject"]);
+        notif.timed_out = true;
+        let notifications = [notif];
+        let (mut list, mut state) = validate(&notifications, 0.0);
+
+        let view = state.view(&notifications[0]);
+        assert_eq!(view.actions.len(), 1);
+        assert_eq!(view.actions[0].label, TIMED_OUT_LABEL);
+        assert_eq!(view.actions[0].state, Some(ActionState::Disabled));
+
+        let report = DebugReport::measured(&mut list, GRect::new(0.0, 0.0, CENTER_W, TEST_HEIGHT));
+        assert!(
+            report.node("Button \"Timed out\"").is_some(),
+            "{}",
+            report.to_text()
+        );
+        assert!(report.node("Button \"Approve\"").is_none());
+
+        let theme = crate::ui::theme();
+        let y = HEADER_H + CARD_GAP;
+        let h = card::card_height(&mut list, &theme, &view, CARD_W, 0.0);
+        let pill = card::action_rects(
+            &mut list,
+            &theme,
+            &view,
+            GRect::new(CARD_PADDING, y, CARD_W, h),
+        )[0];
+        state.update_hover(
+            &notifications,
+            &mut list,
+            &theme,
+            pill.x + 2.0,
+            pill.y + 2.0,
+        );
+        assert_eq!(state.hovered_card_id, Some(1));
+        assert_eq!(state.hovered_action, None);
+    }
+
+    #[test]
+    fn timed_out_card_without_actions_shows_no_pill() {
+        let mut notif = stored(1, "FYI", &[]);
+        notif.timed_out = true;
+        let state = CenterFrameState::new(TEST_HEIGHT);
+        assert!(state.view(&notif).actions.is_empty());
     }
 
     fn validate(notifications: &[StoredNotification], scroll: f32) -> (DrawList, CenterFrameState) {

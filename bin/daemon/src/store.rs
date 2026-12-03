@@ -30,6 +30,11 @@ pub struct StoredNotification {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_notified_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    /// True once the server reported that this notification's response window
+    /// (`maxWait`) closed. Its actions can no longer be taken, so the center
+    /// shows a disabled "Timed out" pill in place of the buttons.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timed_out: bool,
 
     /// Indices of actions whose last invocation failed. Transient UI state so
     /// the center can render the failure; never persisted (a stale "errored"
@@ -118,6 +123,27 @@ impl NotificationStore {
         server_key: String,
         server_label: String,
     ) -> i64 {
+        self.push_historical(payload, server_key, server_label, false)
+    }
+
+    /// Add a notification whose response window the server closed before the
+    /// user acted on it. It is kept for reference with its actions disabled.
+    pub fn add_timed_out(
+        &mut self,
+        payload: NotificationPayload,
+        server_key: String,
+        server_label: String,
+    ) -> i64 {
+        self.push_historical(payload, server_key, server_label, true)
+    }
+
+    fn push_historical(
+        &mut self,
+        payload: NotificationPayload,
+        server_key: String,
+        server_label: String,
+        timed_out: bool,
+    ) -> i64 {
         let id = self.next_id;
         self.next_id += 1;
         self.notifications.push(StoredNotification {
@@ -128,10 +154,34 @@ impl NotificationStore {
             ongoing: false,
             last_notified_at: None,
             created_at: Utc::now(),
+            timed_out,
             errored_actions: HashSet::new(),
         });
         self.save();
         id
+    }
+
+    /// Mark every record with this origin-scoped server ID as timed out.
+    /// Returns true if any record was found (already timed out or not).
+    pub fn mark_timed_out(&mut self, server_key: &str, server_id: &str) -> bool {
+        if server_id.is_empty() {
+            return false;
+        }
+        let mut found = false;
+        let mut changed = false;
+        for n in self
+            .notifications
+            .iter_mut()
+            .filter(|n| n.server_key == server_key && n.payload.id == server_id)
+        {
+            found = true;
+            changed |= !n.timed_out;
+            n.timed_out = true;
+        }
+        if changed {
+            self.save();
+        }
+        found
     }
 
     /// Set/clear the transient "this action failed" flag for a stored
@@ -211,6 +261,7 @@ impl NotificationStore {
             ongoing: true,
             last_notified_at: mark_notified.then_some(now),
             created_at: now,
+            timed_out: false,
             errored_actions: HashSet::new(),
         });
         self.save();
@@ -576,6 +627,29 @@ mod tests {
     }
 
     #[test]
+    fn timed_out_records_persist_and_are_origin_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notifications.json");
+        let mut payload = make_test_payload("Approve?", "deploy");
+        payload.id = "n-1".to_string();
+        {
+            let mut store = NotificationStore::load(path.clone());
+            let id = store.add_timed_out(payload.clone(), "https://one".into(), "One".into());
+            assert!(store.get(id).unwrap().timed_out);
+            store.add_from_origin(payload.clone(), "https://two".into(), "Two".into());
+        }
+        let mut store = NotificationStore::load(path.clone());
+        assert!(store.list()[0].timed_out);
+        assert!(!store.list()[1].timed_out);
+
+        assert!(store.mark_timed_out("https://two", "n-1"));
+        assert!(!store.mark_timed_out("https://three", "n-1"));
+        assert!(!store.mark_timed_out("https://two", ""));
+        let store = NotificationStore::load(path);
+        assert!(store.list().iter().all(|n| n.timed_out));
+    }
+
+    #[test]
     fn legacy_records_without_ongoing_fields_load() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("notifications.json");
@@ -588,5 +662,6 @@ mod tests {
         assert_eq!(store.count(), 1);
         assert_eq!(store.ongoing_count(), 0);
         assert!(store.list()[0].server_key.is_empty());
+        assert!(!store.list()[0].timed_out);
     }
 }

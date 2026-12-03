@@ -257,7 +257,7 @@ fn close_key() -> IconKey {
 fn action_button(action: &CardAction) -> Button {
     let button = Button::new(action.label);
     match action.state {
-        Some(ActionState::Loading) => button.enabled(false),
+        Some(ActionState::Loading | ActionState::Disabled) => button.enabled(false),
         // A failed action stays clickable (a retry), in the danger tone.
         Some(ActionState::Error) => button.tone(Tone::Danger),
         _ => button,

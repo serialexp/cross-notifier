@@ -121,6 +121,9 @@ pub enum ActionState {
     Loading,
     Success,
     Error,
+    /// Drawn but not clickable (the "Timed out" pill on a stored card whose
+    /// response window closed).
+    Disabled,
 }
 
 fn expires_at_for(payload: &NotificationPayload, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
