@@ -1,24 +1,28 @@
 // Notification center panel (wgpu-gameui DrawList), in the Forge style.
-// A persistent side panel displaying stored notifications with scroll, dismiss, and actions.
+//
+// A side panel holding stored notifications, after the redesign's
+// `Center.dc.html`: a dark sheet with a raised header (title, count,
+// Clear All, close), a sunken scrolling body of cards, and an empty state.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
+use wgpu_gameui::color::{hex, rgba8};
 use wgpu_gameui::layout::{CrossAlign, HStack, LayoutNode, Rect as GRect};
 use wgpu_gameui::{
-    Button, CornerRadii, DrawContext, DrawList, FocusState, IconKey, Ink, InputState, PhosphorIcon,
-    StyleResolver, SurfacePainter, TextSize, Theme, Tone,
+    Background, BoxShadow, Button, CornerRadii, DrawContext, DrawList, EdgeWidths, FocusState,
+    GradientAxis, IconKey, Ink, InputState, PhosphorIcon, QuadStyle, StyleResolver, SurfacePainter,
+    TextAlign, TextSize, Theme, Tone, Weight, WrapMode,
 };
 
-use crate::card::{self, CardAction, CardPaint, CardView};
+use crate::card::{self, CardAction, CardKind, CardPaint, CardView};
 use crate::gpu::WindowSurface;
 use crate::notification::ActionState;
 use crate::store::{SharedStore, StoredNotification};
 use crate::ui::UiHost;
 
-// Layout constants (matching Go daemon)
 pub const CENTER_W: f32 = 340.0;
 /// Transparent margin left of, above and below the panel, so its drop shadow
 /// has room inside the window (the right edge sits against the screen edge).
@@ -26,37 +30,119 @@ pub const CENTER_W: f32 = 340.0;
 pub const CENTER_MARGIN: f32 = card::MARGIN;
 /// Center window width: the panel plus its left margin.
 pub const CENTER_WINDOW_W: f32 = CENTER_W + CENTER_MARGIN;
+/// The panel's hairline border.
+const BORDER: f32 = 1.0;
+/// The header's height, its bottom border included.
 const HEADER_H: f32 = 40.0;
-const CARD_GAP: f32 = 8.0;
-const CARD_PADDING: f32 = 10.0;
-const CARD_W: f32 = CENTER_W - CARD_PADDING * 2.0;
+/// Header padding: 12 px on the left, 8 px on the right, 8 px between items.
+const HEADER_PAD_L: f32 = 12.0;
+const HEADER_PAD_R: f32 = 8.0;
+const HEADER_GAP: f32 = 8.0;
+/// The header's title size.
+const HEADER_TITLE_SIZE: f32 = 12.0;
+/// The header's Clear All key: an 11 px label with 3 px / 10 px padding.
+const CLEAR_KEY_H: f32 = 23.0;
+/// The header's close key face.
+const HEADER_CLOSE_SIZE: f32 = 22.0;
+/// Top of the scrolling body, in panel space.
+const BODY_Y: f32 = BORDER + HEADER_H;
+/// Padding around the cards, and the gap between them.
+const BODY_PAD: f32 = 8.0;
+const CARD_GAP: f32 = 6.0;
+/// Left edge and width of a card.
+const CARD_X: f32 = BORDER + BODY_PAD;
+const CARD_W: f32 = CENTER_W - BORDER * 2.0 - BODY_PAD * 2.0;
 const SCROLL_SPEED: f32 = 28.0;
 const SCROLL_BAR_W: f32 = 6.0;
 const SCROLL_BAR_MIN_H: f32 = 24.0;
 const SLIDE_DURATION_MS: f32 = 200.0;
-const HEADER_BUTTON_GAP: f32 = 8.0;
-/// The panel is the theme's backdrop at this opacity, so the cards (panel
-/// surfaces) read as raised above it.
-const PANEL_ALPHA: f32 = 0.95;
+
+/// The empty state: a 28 px glyph, a title and a hint, 10 px apart, centred
+/// in the body above 120 px of bottom padding.
+const EMPTY_ICON: f32 = 28.0;
+const EMPTY_GAP: f32 = 10.0;
+const EMPTY_PAD_X: f32 = 32.0;
+const EMPTY_PAD_B: f32 = 120.0;
+const EMPTY_HINT_W: f32 = 210.0;
+const EMPTY_HINT_LEADING: f32 = 1.5;
+const EMPTY_TITLE: &str = "No notifications";
+const EMPTY_HINT: &str = "Notifications that expire land here until you clear them.";
+
+/// The panel's drop shadow, cast to the left. The design's `-12px 0 30px`
+/// needs ~57 px of empty window; this keeps its colour but tightens it to fit
+/// inside [`CENTER_MARGIN`].
+const PANEL_SHADOW_X: f32 = -4.0;
+const PANEL_SHADOW_BLUR: f32 = 8.0;
 
 /// Caption of the disabled pill that replaces a timed-out card's actions.
 const TIMED_OUT_LABEL: &str = "Timed out";
 
 fn close_key() -> IconKey {
-    IconKey::new(PhosphorIcon::X, IconKey::TOOLBAR).tone(Tone::Ghost)
+    IconKey::new(PhosphorIcon::X, HEADER_CLOSE_SIZE).tone(Tone::Ghost)
 }
 
+fn shadow(x: f32, y: f32, blur: f32, color: [f32; 4], inset: bool) -> BoxShadow {
+    BoxShadow {
+        offset: [x, y],
+        blur,
+        spread: 0.0,
+        color,
+        inset,
+    }
+}
+
+fn gradient(top: u32, bottom: u32) -> Background {
+    Background::LinearGradient {
+        start: hex(top),
+        end: hex(bottom),
+        axis: GradientAxis::Vertical,
+    }
+}
+
+/// A flat surface: a gradient with an optional border on some edges.
+fn surface(background: Background, borders: EdgeWidths, border_color: u32) -> QuadStyle {
+    QuadStyle {
+        background,
+        border_widths: borders,
+        border_color: hex(border_color),
+        corner_radii: CornerRadii::default(),
+    }
+}
+
+fn panel_shadows() -> [BoxShadow; 2] {
+    [
+        shadow(
+            PANEL_SHADOW_X,
+            0.0,
+            PANEL_SHADOW_BLUR,
+            rgba8([0, 0, 0], 0.5),
+            false,
+        ),
+        shadow(1.0, 0.0, 0.0, rgba8([255, 255, 255], 0.05), true),
+    ]
+}
+
+/// Rects of the header's Clear All and close keys, for a panel whose left
+/// edge is at `x_offset`.
 fn header_button_rects(list: &mut DrawList, theme: &Theme, x_offset: f32) -> (GRect, GRect) {
-    let s = StyleResolver::new(theme);
+    let overlay = card::key_overlay(CLEAR_KEY_H);
+    let s = StyleResolver::with_overlay(theme, &overlay);
     let clear_size = Button::new("Clear All").intrinsic_size(list, &s);
-    let [close_w, close_h] = close_key().outer_size(&s);
-    let layout = HStack::new(HEADER_BUTTON_GAP)
+    let [close_w, close_h] = close_key().outer_size(&StyleResolver::new(theme));
+    let left = x_offset + BORDER + HEADER_PAD_L;
+    let layout = HStack::new(HEADER_GAP)
         .child_fill(clear_size.1)
         .child(clear_size.0, clear_size.1)
         .align(CrossAlign::Center)
         .child(close_w, close_h)
         .align(CrossAlign::Center)
-        .layout(GRect::new(x_offset, 0.0, CENTER_W - 8.0, HEADER_H));
+        .layout(GRect::new(
+            left,
+            BORDER,
+            x_offset + CENTER_W - BORDER - HEADER_PAD_R - left,
+            // The bottom border sits below the centred content.
+            HEADER_H - 1.0,
+        ));
     (layout.get(2), layout.get(3))
 }
 
@@ -68,6 +154,56 @@ fn icon_key(id: i64) -> String {
 /// Smoothstep easing for the hover-expand animation.
 fn ease(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
+}
+
+/// The design's carved text: a hard black edge one pixel above the glyphs.
+fn carve(block: wgpu_gameui::TextBlock) -> wgpu_gameui::TextBlock {
+    block.with_shadow(0, 0, 0, 128, 0.0, -1.0, 0.0)
+}
+
+/// Draw an empty state (a glyph, a title and a hint, centred) in the body
+/// area `body`.
+fn draw_empty_state(
+    list: &mut DrawList,
+    s: &StyleResolver,
+    body: GRect,
+    icon: PhosphorIcon,
+    title: &str,
+    hint: &str,
+) {
+    let title_block = |x: f32, y: f32| {
+        carve(
+            s.sans_block(title, x, y, TextSize::Menu, Ink::Tab)
+                .with_max_width(body.width),
+        )
+    };
+    let hint_size = s.text_size(TextSize::Dense);
+    let hint_w = EMPTY_HINT_W.min(body.width - EMPTY_PAD_X * 2.0).max(1.0);
+    let hint_block = |x: f32, y: f32| {
+        s.sans_block(hint, x, y, TextSize::Dense, Ink::Muted)
+            .with_line_height(hint_size * EMPTY_HINT_LEADING)
+            .with_max_width(hint_w)
+            .with_wrap(WrapMode::WordOrGlyph)
+            .with_align(TextAlign::Center)
+    };
+    let (title_w, title_h) = list.measure_block(&title_block(0.0, 0.0));
+    let hint_h = list.measure_block(&hint_block(0.0, 0.0)).1;
+    let total = EMPTY_ICON + EMPTY_GAP + title_h + EMPTY_GAP + hint_h;
+
+    let center_x = body.x + body.width * 0.5;
+    let mut y = body.y + ((body.height - EMPTY_PAD_B - total) * 0.5).max(0.0);
+    let icon_rect = GRect::new(center_x - EMPTY_ICON * 0.5, y, EMPTY_ICON, EMPTY_ICON);
+    // A hard shadow one pixel above, like the carved text.
+    list.phosphor_icon(
+        GRect::new(icon_rect.x, icon_rect.y - 1.0, EMPTY_ICON, EMPTY_ICON),
+        icon,
+        rgba8([0, 0, 0], 0.6),
+    );
+    list.phosphor_icon(icon_rect, icon, s.ink(Ink::Empty));
+    y += EMPTY_ICON + EMPTY_GAP;
+    list.text(title_block(center_x - title_w * 0.5, y));
+    y += title_h + EMPTY_GAP;
+    list.text(hint_block(center_x - hint_w * 0.5, y));
 }
 
 /// CPU-only state needed to lay out and build a notification-center frame.
@@ -84,6 +220,8 @@ struct CenterFrameState {
     hovered_clear_all: bool,
     hovered_close: bool,
     hovered_action: Option<(i64, usize)>,
+    /// The pointer is over the hovered card's × key.
+    hovered_dismiss: bool,
     expand_states: std::collections::HashMap<i64, f32>,
     icon_ids: HashSet<i64>,
 }
@@ -100,6 +238,7 @@ impl CenterFrameState {
             hovered_clear_all: false,
             hovered_close: false,
             hovered_action: None,
+            hovered_dismiss: false,
             expand_states: std::collections::HashMap::new(),
             icon_ids: HashSet::new(),
         }
@@ -109,6 +248,11 @@ impl CenterFrameState {
     /// space. Fully closed moves the shadow off-screen along with the panel.
     fn slide_offset(&self) -> f32 {
         (1.0 - self.slide_t) * CENTER_WINDOW_W
+    }
+
+    /// Height of the scrolling body.
+    fn body_h(&self) -> f32 {
+        (self.panel_h - BODY_Y - BORDER).max(0.0)
     }
 
     /// Build the exact frame consumed by the live renderer without requiring a
@@ -123,9 +267,9 @@ impl CenterFrameState {
         notifications: &[StoredNotification],
     ) {
         let s = StyleResolver::new(theme);
-        let slide_offset = self.slide_offset();
-        let content_y = HEADER_H;
-        let content_h = self.panel_h - HEADER_H;
+        let x = self.slide_offset();
+        let body_h = self.body_h();
+        let inner_w = CENTER_W - BORDER * 2.0;
 
         list.push_transform();
         list.translate(CENTER_MARGIN, CENTER_MARGIN);
@@ -134,48 +278,74 @@ impl CenterFrameState {
         // viewport, so name the aggregate without declaring the viewport as a
         // hard allocation boundary.
         list.push_debug_scope("center.panel");
-        // The popup's drop shadow, so the panel lifts off the desktop the same way.
-        list.box_shadow_outset(
-            GRect::new(slide_offset, 0.0, CENTER_W, self.panel_h),
-            CornerRadii::default(),
-            card::popup_shadow(theme),
+        let panel = GRect::new(x, 0.0, CENTER_W, self.panel_h);
+        card::paint_surface(
+            list,
+            panel,
+            surface(
+                gradient(0x15191d, 0x0f1215),
+                EdgeWidths::uniform(BORDER),
+                0x030405,
+            ),
+            &panel_shadows(),
+            |list| {
+                // The sunken body, then the raised header over its top edge.
+                let body = GRect::new(x + BORDER, BODY_Y, inner_w, body_h);
+                card::paint_surface(
+                    list,
+                    body,
+                    surface(
+                        gradient(0x14171a, 0x101315),
+                        EdgeWidths::uniform(0.0),
+                        0x000000,
+                    ),
+                    &[shadow(0.0, 1.0, 3.0, rgba8([0, 0, 0], 0.5), true)],
+                    |_| {},
+                );
+                let header = GRect::new(x + BORDER, BORDER, inner_w, HEADER_H);
+                list.push_debug_scope_rect("center.header", header);
+                card::paint_surface(
+                    list,
+                    header,
+                    surface(
+                        gradient(0x272d33, 0x181c20),
+                        EdgeWidths::new(0.0, 0.0, 1.0, 0.0),
+                        0x0a0b0d,
+                    ),
+                    &[shadow(0.0, 1.0, 0.0, rgba8([255, 255, 255], 0.11), true)],
+                    |_| {},
+                );
+                list.pop_debug_scope();
+            },
         );
-        let bg = theme.background;
-        list.quad(
-            slide_offset,
-            0.0,
-            CENTER_W,
-            self.panel_h,
-            [bg[0], bg[1], bg[2], PANEL_ALPHA],
-        );
-        // Hard left edge against the desktop.
-        list.quad(slide_offset, 0.0, 1.0, self.panel_h, theme.panel_border);
-        list.push_debug_scope_rect(
-            "center.header",
-            GRect::new(slide_offset, 0.0, CENTER_W, HEADER_H),
-        );
-        self.draw_header(list, theme, slide_offset, notifications.is_empty());
-        list.pop_debug_scope();
+        self.draw_header(list, theme, x, notifications.len());
 
         if notifications.is_empty() {
-            let text = "No notifications";
-            let tw = s.sans_width(list, text, TextSize::Row);
-            let tx = slide_offset + (CENTER_W - tw) * 0.5;
-            let ty = content_y + content_h * 0.4;
-            list.text(s.sans_block(text, tx, ty, TextSize::Row, Ink::Dim));
+            draw_empty_state(
+                list,
+                &s,
+                GRect::new(
+                    x + BORDER + EMPTY_PAD_X,
+                    BODY_Y,
+                    inner_w - EMPTY_PAD_X * 2.0,
+                    body_h,
+                ),
+                PhosphorIcon::Tray,
+                EMPTY_TITLE,
+                EMPTY_HINT,
+            );
         } else {
             self.content_height = self.calculate_content_height(notifications, list, theme);
-            let max_scroll = (self.content_height - content_h).max(0.0);
+            let max_scroll = (self.content_height - body_h).max(0.0);
             self.scroll_offset = self.scroll_offset.clamp(0.0, max_scroll);
 
-            list.push_clip_viewport(GRect::new(slide_offset, content_y, CENTER_W, content_h));
-            // Cards start a gap below the header divider.
-            let mut y = content_y + CARD_GAP - self.scroll_offset;
+            list.push_clip_viewport(GRect::new(x + BORDER, BODY_Y, inner_w, body_h));
+            let mut y = BODY_Y + BODY_PAD - self.scroll_offset;
             for notification in notifications {
                 let view = self.view(notification);
                 let expand_t = self.expand_t(notification.id);
                 let card_h = card::card_height(list, theme, &view, CARD_W, expand_t);
-                let rect = GRect::new(slide_offset + CARD_PADDING, y, CARD_W, card_h);
+                let rect = GRect::new(x + CARD_X, y, CARD_W, card_h);
                 list.push_debug_scope_rect(format!("center.card.{}", notification.id), rect);
                 card::draw_card(
                     list,
@@ -186,7 +356,7 @@ impl CenterFrameState {
                         expand_t,
                         hovered: self.hovered_card_id == Some(notification.id),
                         controls: Some((self.cursor_pos.0 as f32, self.cursor_pos.1 as f32)),
-                        shadow: false,
+                        behind: false,
                     },
                 );
                 list.pop_debug_scope();
@@ -194,9 +364,9 @@ impl CenterFrameState {
             }
             list.pop_clip();
 
-            if self.content_height > content_h {
+            if self.content_height > body_h {
                 list.push_debug_scope("center.scrollbar");
-                self.draw_scroll_bar(list, theme, slide_offset, content_y, content_h);
+                self.draw_scroll_bar(list, theme, x, BODY_Y, body_h);
                 list.pop_debug_scope();
             }
         }
@@ -208,12 +378,14 @@ impl CenterFrameState {
     fn view<'a>(&self, notif: &'a StoredNotification) -> CardView<'a> {
         let via_server = card::via_server(&notif.server_key, &notif.server_label);
         CardView {
+            kind: CardKind::Center,
             title: &notif.payload.title,
             message: &notif.payload.message,
             meta: card::meta_text(
                 &notif.payload.source,
                 via_server,
                 &notif.server_label,
+                notif.payload.exclusive,
                 Some(&format_time_ago(notif.created_at)),
             ),
             via_server,
@@ -245,7 +417,7 @@ impl CenterFrameState {
                     })
                     .collect()
             },
-            closable: false,
+            ongoing: notif.ongoing,
         }
     }
 
@@ -329,13 +501,13 @@ impl CenterState {
     }
 
     fn clamp_scroll(&mut self) {
-        let visible_h = self.frame.panel_h - HEADER_H;
+        let visible_h = self.frame.body_h();
         let max = (self.frame.content_height - visible_h).max(0.0);
         self.frame.scroll_offset = self.frame.scroll_offset.clamp(0.0, max);
     }
 
     /// Returns the clicked element, if any.
-    pub fn on_click(&self, _store: &SharedStore) -> Option<CenterClick> {
+    pub fn on_click(&self, store: &SharedStore) -> Option<CenterClick> {
         let (cx, cy) = self.frame.cursor_pos;
         let cx = cx as f32 - self.frame.slide_offset();
 
@@ -354,12 +526,19 @@ impl CenterState {
             return Some(CenterClick::Action(id, idx));
         }
 
-        // Click on a card body (expand/collapse or no-op)
-        if (0.0..=CENTER_W).contains(&cx)
-            && cy as f32 > HEADER_H
-            && let Some(id) = self.frame.hovered_card_id
-        {
-            return Some(CenterClick::CardBody(id));
+        let id = self.frame.hovered_card_id?;
+        if self.frame.hovered_dismiss {
+            return Some(CenterClick::Dismiss(id));
+        }
+
+        // A click on the card body dismisses only cards with nothing left to
+        // act on; the rest go through their × key, as on the popup.
+        if (0.0..=CENTER_W).contains(&cx) && cy as f32 > BODY_Y {
+            let store = store.read().unwrap();
+            let notif = store.list().iter().find(|n| n.id == id)?;
+            if self.frame.view(notif).body_click_dismisses() {
+                return Some(CenterClick::Dismiss(id));
+            }
         }
 
         None
@@ -443,20 +622,28 @@ impl CenterState {
 }
 
 impl CenterFrameState {
-    fn draw_header(&self, list: &mut DrawList, theme: &Theme, x_offset: f32, is_empty: bool) {
+    fn draw_header(&self, list: &mut DrawList, theme: &Theme, x_offset: f32, count: usize) {
         let s = StyleResolver::new(theme);
-        let title = "Notifications";
-        let block = s.sans_block(title, 0.0, 0.0, TextSize::Menu, Ink::Title);
-        let title_h = list.measure_block(&block).1;
-        list.text(s.sans_block(
-            title,
-            x_offset + CARD_PADDING,
-            (HEADER_H - title_h) * 0.5,
-            TextSize::Menu,
-            Ink::Title,
-        ));
-        // Divider between the header and the scrolling list.
-        list.quad(x_offset, HEADER_H - 1.0, CENTER_W, 1.0, theme.panel_border);
+        // Content is centred above the header's 1 px bottom border.
+        let content_h = HEADER_H - 1.0;
+        let mut title = carve(
+            s.sans_block("Notifications", 0.0, 0.0, TextSize::Menu, Ink::Title)
+                .with_size(HEADER_TITLE_SIZE)
+                .with_weight(Weight::MEDIUM),
+        );
+        let (title_w, title_h) = list.measure_block(&title);
+        let title_x = x_offset + BORDER + HEADER_PAD_L;
+        title.x = title_x;
+        title.y = BORDER + (content_h - title_h) * 0.5;
+        list.text(title);
+        if count > 0 {
+            let mut count_block =
+                s.mono_block(count.to_string(), 0.0, 0.0, TextSize::Meta, Ink::Muted);
+            let count_h = list.measure_block(&count_block).1;
+            count_block.x = title_x + title_w + HEADER_GAP;
+            count_block.y = BORDER + (content_h - count_h) * 0.5;
+            list.text(count_block);
+        }
 
         // Header actions are real gameui keys laid out by an HStack. Clear All
         // uses the button's intrinsic (fit-content) width.
@@ -467,10 +654,13 @@ impl CenterFrameState {
             ..Default::default()
         };
         let mut focus = FocusState::new();
-        let mut ctx = DrawContext::new(list, &mut focus, theme, &input, CENTER_W, HEADER_H);
-        if !is_empty {
+        if count > 0 {
+            let overlay = card::key_overlay(CLEAR_KEY_H);
+            let mut ctx = DrawContext::new(list, &mut focus, theme, &input, CENTER_W, HEADER_H)
+                .with_style(&overlay);
             Button::new("Clear All").draw(clear_rect, &mut ctx);
         }
+        let mut ctx = DrawContext::new(list, &mut focus, theme, &input, CENTER_W, HEADER_H);
         close_key().draw(close_rect, &mut ctx);
     }
 
@@ -486,6 +676,7 @@ impl CenterFrameState {
         self.hovered_clear_all = false;
         self.hovered_close = false;
         self.hovered_action = None;
+        self.hovered_dismiss = false;
 
         let (clear_rect, close_rect) = header_button_rects(list, theme, 0.0);
         if close_rect.contains(cx, cy) {
@@ -499,17 +690,21 @@ impl CenterFrameState {
         }
 
         // Cards
-        if cy < HEADER_H {
+        if cy < BODY_Y {
             return;
         }
 
-        let mut y = HEADER_H + CARD_GAP - self.scroll_offset;
+        let mut y = BODY_Y + BODY_PAD - self.scroll_offset;
         for notif in notifications {
             let view = self.view(notif);
             let card_h = card::card_height(list, theme, &view, CARD_W, self.expand_t(notif.id));
-            let rect = GRect::new(CARD_PADDING, y, CARD_W, card_h);
+            let rect = GRect::new(CARD_X, y, CARD_W, card_h);
             if rect.contains(cx, cy) {
                 self.hovered_card_id = Some(notif.id);
+                if card::close_rect(theme, rect).contains(cx, cy) {
+                    self.hovered_dismiss = true;
+                    return;
+                }
                 if notif.timed_out {
                     // The pill stands in for the actions; it isn't one of them.
                     return;
@@ -560,12 +755,15 @@ impl CenterFrameState {
         list: &mut DrawList,
         theme: &Theme,
     ) -> f32 {
-        let mut h = CARD_GAP;
-        for notif in notifications {
-            let view = self.view(notif);
-            h += card::card_height(list, theme, &view, CARD_W, self.expand_t(notif.id)) + CARD_GAP;
-        }
-        h
+        let cards: f32 = notifications
+            .iter()
+            .map(|notif| {
+                let view = self.view(notif);
+                card::card_height(list, theme, &view, CARD_W, self.expand_t(notif.id))
+            })
+            .sum();
+        let gaps = CARD_GAP * notifications.len().saturating_sub(1) as f32;
+        BODY_PAD * 2.0 + cards + gaps
     }
 
     fn draw_scroll_bar(
@@ -594,7 +792,8 @@ impl CenterFrameState {
         let chrome = theme.chrome.scrollbar;
         let style = chrome.thumb[0];
         let rect = GRect::new(
-            x_offset + CENTER_W - SCROLL_BAR_W - 2.0,
+            // Inside the body's right padding.
+            x_offset + CENTER_W - BORDER - SCROLL_BAR_W - 1.0,
             thumb_y,
             SCROLL_BAR_W,
             thumb_h,
@@ -616,7 +815,7 @@ impl CenterFrameState {
 /// Logical height of the panel in a window whose surface is `surface_h`
 /// physical pixels tall: the window minus the top and bottom margins.
 fn panel_height(surface_h: u32, scale: f64) -> f32 {
-    (surface_h as f32 / scale as f32 - CENTER_MARGIN * 2.0).max(HEADER_H)
+    (surface_h as f32 / scale as f32 - CENTER_MARGIN * 2.0).max(BODY_Y + BORDER)
 }
 
 #[derive(Debug)]
@@ -624,7 +823,8 @@ pub enum CenterClick {
     Close,
     ClearAll,
     Action(i64, usize),
-    CardBody(i64),
+    /// Remove a card: its × key, or a body click on a card with no actions.
+    Dismiss(i64),
 }
 
 pub fn format_time_ago(created_at: DateTime<Utc>) -> String {
@@ -666,6 +866,13 @@ mod tests {
     use chrono::Duration;
     use wgpu_gameui::debug::LintConfig;
     use wgpu_gameui::{DebugReport, HeadlessGpu, shared_font_system, write_png};
+
+    /// The area the panel at `rect` paints, its shadow included.
+    fn panel_ink_rect(rect: GRect) -> GRect {
+        panel_shadows()
+            .iter()
+            .fold(rect, |ink, shadow| ink.union(shadow.ink_rect(rect)))
+    }
 
     /// Panel height in tests; the window adds the margins around it.
     const TEST_HEIGHT: f32 = 500.0;
@@ -725,14 +932,10 @@ mod tests {
         assert!(report.node("Button \"Approve\"").is_none());
 
         let theme = crate::ui::theme();
-        let y = HEADER_H + CARD_GAP;
+        let y = BODY_Y + BODY_PAD;
         let h = card::card_height(&mut list, &theme, &view, CARD_W, 0.0);
-        let pill = card::action_rects(
-            &mut list,
-            &theme,
-            &view,
-            GRect::new(CARD_PADDING, y, CARD_W, h),
-        )[0];
+        let pill =
+            card::action_rects(&mut list, &theme, &view, GRect::new(CARD_X, y, CARD_W, h))[0];
         state.update_hover(
             &notifications,
             &mut list,
@@ -776,6 +979,42 @@ mod tests {
         let report = DebugReport::measured(&mut list, window_rect());
         assert!(report.node("center.panel").is_some());
         assert!(report.node("center.header").is_some());
+        assert!(
+            report.node("\"No notifications\"").is_some(),
+            "{}",
+            report.to_text()
+        );
+        assert!(report.node("Button \"Clear All\"").is_none());
+    }
+
+    #[test]
+    fn hovering_a_cards_close_key_marks_it_for_dismissal() {
+        let notifications = [stored(1, "Approve the deploy?", &["Approve"])];
+        let (mut list, mut state) = validate(&notifications, 0.0);
+        let theme = crate::ui::theme();
+        let view = state.view(&notifications[0]);
+        let h = card::card_height(&mut list, &theme, &view, CARD_W, 0.0);
+        let rect = GRect::new(CARD_X, BODY_Y + BODY_PAD, CARD_W, h);
+        let close = card::close_rect(&theme, rect);
+        state.update_hover(
+            &notifications,
+            &mut list,
+            &theme,
+            close.x + 2.0,
+            close.y + 2.0,
+        );
+        assert_eq!(state.hovered_card_id, Some(1));
+        assert!(state.hovered_dismiss);
+        assert_eq!(state.hovered_action, None);
+
+        state.update_hover(
+            &notifications,
+            &mut list,
+            &theme,
+            rect.x + 20.0,
+            rect.y + 20.0,
+        );
+        assert!(!state.hovered_dismiss);
     }
 
     #[test]
@@ -809,7 +1048,7 @@ mod tests {
             ))
             .collect();
         let (_, top) = validate(&notifications, 0.0);
-        assert!(top.content_height > TEST_HEIGHT - HEADER_H);
+        assert!(top.content_height > TEST_HEIGHT - BODY_Y);
         let (mut list, scrolled) = validate(&notifications, f32::MAX);
         assert!(scrolled.scroll_offset > 0.0);
         let report = DebugReport::measured(&mut list, window_rect());
@@ -850,15 +1089,15 @@ mod tests {
             &[],
         );
         local.server_key = crate::server::LOCAL_SERVER_KEY.to_string();
-        let notifications = [
-            stored(
-                1,
-                "An expanded-looking center card with action buttons.",
-                &["Open", "Dismiss"],
-            ),
-            timed_out,
-            local,
-        ];
+        let mut ongoing = stored(
+            1,
+            "An ongoing, exclusive center card with action buttons.",
+            &["Open", "Dismiss"],
+        );
+        ongoing.ongoing = true;
+        ongoing.payload.exclusive = true;
+        ongoing.errored_actions.insert(1);
+        let notifications = [ongoing, timed_out, local];
         let mut list = gpu.draw_list();
         let mut state = CenterFrameState::new(TEST_HEIGHT);
         state.slide_t = 1.0;
@@ -872,12 +1111,22 @@ mod tests {
         let pixels = gpu.capture_on(&list, size, wgpu_gameui::Srgb::TRANSPARENT);
         write_png(output.join("frame.png"), &pixels, size).expect("write center screenshot");
         println!("wrote {}", output.join("frame.png").display());
+
+        // The empty state.
+        let mut list = gpu.draw_list();
+        let mut state = CenterFrameState::new(TEST_HEIGHT);
+        state.slide_t = 1.0;
+        state.build_frame(&mut list, &crate::ui::theme(), &[]);
+        DebugReport::measured(&mut list, window).assert_clean();
+        let pixels = gpu.capture_on(&list, size, wgpu_gameui::Srgb::TRANSPARENT);
+        write_png(output.join("empty.png"), &pixels, size).expect("write empty screenshot");
+        println!("wrote {}", output.join("empty.png").display());
     }
 
     #[test]
     fn panel_shadow_fits_inside_the_window_margin() {
         let panel = GRect::new(CENTER_MARGIN, CENTER_MARGIN, CENTER_W, TEST_HEIGHT);
-        let ink = card::popup_shadow(&crate::ui::theme()).ink_rect(panel);
+        let ink = panel_ink_rect(panel);
         let window = window_rect();
         assert!(ink.x >= 0.0 && ink.y >= 0.0, "{ink:?}");
         assert!(ink.bottom() <= window.bottom(), "{ink:?}");
@@ -894,7 +1143,7 @@ mod tests {
     fn fully_closed_panel_slides_its_shadow_out_of_the_window() {
         let mut state = CenterFrameState::new(TEST_HEIGHT);
         state.slide_t = 0.0;
-        let ink = card::popup_shadow(&crate::ui::theme()).ink_rect(GRect::new(
+        let ink = panel_ink_rect(GRect::new(
             CENTER_MARGIN + state.slide_offset(),
             CENTER_MARGIN,
             CENTER_W,

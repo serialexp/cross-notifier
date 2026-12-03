@@ -1,16 +1,20 @@
 // Notification card rendering (wgpu-gameui DrawList), in the Forge style.
 //
-// One card painter serves both the popup toasts and the notification center:
-// Forge's toast chrome (panel surface, hairline border, top highlight, drop
-// shadow), a severity pip, an optional icon, a title over a wrapped body, a
-// mono metadata line, and an optional row of real gameui `Button`s. Layout and
-// hit-testing share the same geometry functions so the two cannot drift.
+// One card painter serves both the popup toasts and the notification center,
+// following the cross-notifier redesign (`Main.dc.html` / `Center.dc.html` on
+// the design canvas): a gradient sheet inside a hairline border, a 3 px status
+// bar down the left edge, an optional 32 px icon, a carved title over a
+// clamped body, a mono metadata line, an optional row of real gameui keys,
+// and a ghost × that shows while the card is hovered. Layout and hit-testing
+// share the same geometry functions so the two cannot drift.
 
+use wgpu_gameui::color::{hex, oklch, rgba8};
 use wgpu_gameui::layout::Rect;
 use wgpu_gameui::{
-    Background, BoxShadow, Button, DrawContext, DrawList, FocusState, IconKey, Ink, InputState,
-    LayerStack, PhosphorIcon, QuadStyle, Severity, StructuralLine, StyleKey, StyleResolver,
-    SurfacePainter, TextBlock, TextSize, Theme, Tone, WrapMode,
+    Background, Badge, BadgeTone, BoxShadow, Button, CornerRadii, DrawContext, DrawList,
+    EdgeWidths, FocusState, GradientAxis, IconKey, Ink, InputState, LayerStack, PhosphorIcon,
+    QuadStyle, Severity, StyleKey, StyleOverlay, StyleResolver, StyleValue, SurfacePainter,
+    TextBlock, TextSize, Theme, Tone, Weight, WrapMode,
 };
 
 use crate::notification::{ActionState, Notification};
@@ -27,40 +31,62 @@ pub const MAX_VISIBLE: usize = 4;
 pub const STACK_PEEK: f32 = 20.0;
 const STACK_SHRINK: f32 = 0.02; // each stacked card shrinks by 2%
 
-/// Padding inside a card (Forge toast: `9px 10px`).
-const PAD_X: f32 = 10.0;
-const PAD_Y: f32 = 9.0;
-/// The severity pip's width.
-const PIP_W: f32 = 3.0;
-/// Space between the pip, the icon, the text and the close key.
-const GAP: f32 = 9.0;
-/// Space between the title and the body.
-const LINE_GAP: f32 = 2.0;
-/// Space above the metadata line.
-const META_GAP: f32 = 4.0;
-/// Space between the server icon and the metadata text.
-const META_ICON_GAP: f32 = 4.0;
-/// The body's line height, as a multiple of its size (Forge toast).
+/// The card's hairline border and corner radius.
+const BORDER: f32 = 1.0;
+const RADIUS: f32 = 1.0;
+/// The status bar down the card's left edge.
+const STATUS_BAR_W: f32 = 3.0;
+/// A toast's resting height; hover-expanding a long body grows it.
+const TOAST_MIN_H: f32 = 120.0;
+/// Side of the icon slot.
+pub const ICON_SIZE: f32 = 32.0;
+/// Space between the icon and the text column.
+const ICON_GAP: f32 = 10.0;
+/// Space between the title, body, metadata and action rows.
+const TEXT_GAP: f32 = 3.0;
+/// Extra space above the action row, and between action keys.
+const ACTION_MARGIN: f32 = 4.0;
+const ACTION_GAP_X: f32 = 6.0;
+/// Room kept clear right of the title for the × key.
+const TITLE_PAD_R: f32 = 20.0;
+/// Space between the title and the "ongoing" badge.
+const BADGE_GAP: f32 = 6.0;
+/// Extra space above an expanded toast's metadata (the design's hovered card).
+const EXPANDED_META_GAP: f32 = 2.0;
+/// Line heights, as multiples of the text size.
+const TITLE_LEADING: f32 = 1.3;
 const BODY_LEADING: f32 = 1.45;
+const META_LEADING: f32 = 1.3;
+/// The metadata line's mono size.
+const META_SIZE: f32 = 9.5;
 /// Body lines shown while a card is collapsed.
 const COLLAPSED_LINES: f32 = 2.0;
-/// Side of the drawn notification icon.
-pub const ICON_DRAW: f32 = 40.0;
-/// Space above the action row, and between action buttons.
-const ACTION_GAP_Y: f32 = 8.0;
-const ACTION_GAP_X: f32 = 6.0;
+/// Space between the server icon and the metadata text.
+const META_ICON_GAP: f32 = 4.0;
+/// The ghost × key: its face size and its inset from the card's corner.
+const CLOSE_SIZE: f32 = 18.0;
+const CLOSE_INSET: f32 = 5.0;
+/// Action keys: 11 px labels, 10 px side padding, a 19 px face plus 2 px
+/// travel (the design's `pad="2px 10px"` key).
+pub const KEY_FONT: f32 = 11.0;
+pub const KEY_PAD_X: f32 = 10.0;
+const ACTION_KEY_H: f32 = 21.0;
+/// A running action's key is at least this wide while it shows busy dots.
+const LOADING_KEY_MIN_W: f32 = 60.0;
 
-/// The popup's drop shadow. Forge's toast shadow (30px blur, 12px drop) needs
-/// ~60px of empty window around every card; this keeps its colour but tightens
-/// it to fit inside [`MARGIN`].
+/// The popup's drop shadow. The design's sheet shadow (40px blur, 16px drop)
+/// needs ~76px of empty window around every card; this keeps its colour but
+/// tightens it to fit inside [`MARGIN`].
 const SHADOW_BLUR: f32 = 8.0;
 const SHADOW_Y: f32 = 3.0;
 
-/// Gap between the ongoing / overflow indicators and the cards.
-const INDICATOR_GAP: f32 = 6.0;
-/// Height and horizontal padding of the indicator chips.
-const INDICATOR_H: f32 = 22.0;
-const INDICATOR_PAD_X: f32 = 12.0;
+/// The stack labels ("2 ongoing notifications", "6 notifications total"):
+/// plain text with 6 px of padding, 8 px from the cards.
+const LABEL_PAD: f32 = 6.0;
+const LABEL_LINE_H: f32 = 14.0;
+const LABEL_GAP: f32 = 8.0;
+/// Height of one stack label, padding included.
+const LABEL_H: f32 = LABEL_PAD * 2.0 + LABEL_LINE_H;
 
 /// Map a notification's `status` string onto Forge's severity tones.
 pub fn severity(status: &str) -> Severity {
@@ -69,6 +95,65 @@ pub fn severity(status: &str) -> Severity {
         "warning" => Severity::Warning,
         "error" => Severity::Error,
         _ => Severity::Info,
+    }
+}
+
+/// The status bar colour for a severity (the design's `--notify-info`, `--ok`,
+/// `--warn-rule` and `--danger-rule`).
+pub fn status_color(theme: &Theme, severity: Severity) -> [f32; 4] {
+    match severity {
+        Severity::Info => theme.info,
+        Severity::Success => oklch(0.7, 0.14, 145.0, 1.0),
+        Severity::Warning => oklch(0.78, 0.14, 75.0, 1.0),
+        Severity::Error => oklch(0.62, 0.18, 25.0, 1.0),
+    }
+}
+
+/// Where a card is shown; the two differ in padding, height, fill and shadow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardKind {
+    /// A popup toast: at least 120 px tall, metadata pinned to the bottom.
+    Toast,
+    /// A card in the notification center: as tall as its content.
+    Center,
+}
+
+impl CardKind {
+    /// Padding inside the border: top, right, bottom, left (the left side
+    /// also clears the status bar).
+    fn padding(self) -> [f32; 4] {
+        match self {
+            CardKind::Toast => [12.0, 12.0, 12.0, 15.0],
+            CardKind::Center => [10.0, 10.0, 10.0, 13.0],
+        }
+    }
+
+    fn min_height(self) -> f32 {
+        match self {
+            CardKind::Toast => TOAST_MIN_H,
+            CardKind::Center => 0.0,
+        }
+    }
+
+    /// Whether the metadata and actions sit at the bottom of a card taller
+    /// than its content.
+    fn pins_meta(self) -> bool {
+        self == CardKind::Toast
+    }
+
+    /// The card's vertical gradient, lighter while hovered.
+    fn fill(self, hovered: bool) -> Background {
+        let (top, bottom) = match (self, hovered) {
+            (CardKind::Toast, false) => (0x15191d, 0x0f1215),
+            (CardKind::Toast, true) => (0x1b2025, 0x13171a),
+            (CardKind::Center, false) => (0x171b1f, 0x111417),
+            (CardKind::Center, true) => (0x1d2227, 0x15191c),
+        };
+        Background::LinearGradient {
+            start: hex(top),
+            end: hex(bottom),
+            axis: GradientAxis::Vertical,
+        }
     }
 }
 
@@ -84,6 +169,7 @@ pub struct CardAction<'a> {
 /// [`Notification`] or a stored center entry).
 #[derive(Debug, Clone)]
 pub struct CardView<'a> {
+    pub kind: CardKind,
     pub title: &'a str,
     pub message: &'a str,
     /// Muted metadata line under the body (sender, server, time); see
@@ -96,20 +182,19 @@ pub struct CardView<'a> {
     /// Atlas key of the card's icon (registered in `UiHost`), if any.
     pub icon_key: Option<String>,
     pub actions: Vec<CardAction<'a>>,
-    /// Whether the card shows a close (×) key in its top-right corner.
-    pub closable: bool,
+    /// An ongoing notification: the title carries an "ongoing" badge.
+    pub ongoing: bool,
 }
 
 impl<'a> CardView<'a> {
-    /// The card for a popup notification. Cards with actions get a close key
-    /// (a body click does nothing on them); action-less cards dismiss on any
-    /// click, so they need none.
+    /// The card for a popup notification.
     pub fn popup(notification: &'a Notification) -> Self {
         let via_server = via_server(&notification.server_key, &notification.server_label);
         let meta = meta_text(
             notification.source(),
             via_server,
             &notification.server_label,
+            notification.payload.exclusive,
             None,
         );
         let actions: Vec<_> = notification
@@ -123,6 +208,7 @@ impl<'a> CardView<'a> {
             })
             .collect();
         Self {
+            kind: CardKind::Toast,
             title: notification.title(),
             message: notification.message(),
             meta,
@@ -132,9 +218,18 @@ impl<'a> CardView<'a> {
                 .icon
                 .is_some()
                 .then(|| format!("popup-{}", notification.id)),
-            closable: !actions.is_empty(),
             actions,
+            ongoing: false,
         }
+    }
+
+    /// Whether a click on the card body dismisses it. Cards with actions only
+    /// dismiss through their × key, so a missed click on a key never throws
+    /// the notification away.
+    pub fn body_click_dismisses(&self) -> bool {
+        self.actions
+            .iter()
+            .all(|action| action.state == Some(ActionState::Disabled))
     }
 }
 
@@ -150,10 +245,17 @@ pub fn via_server(server_key: &str, server_label: &str) -> bool {
 }
 
 /// The card's metadata line: the sender, then the server it came through (if
-/// any), then the age when given. A local notification with no sender reads
+/// any), then "exclusive" for a notification only one client may act on,
+/// then the age when given. A local notification with no sender reads
 /// "local" so the line is never blank.
-pub fn meta_text(source: &str, via_server: bool, server_label: &str, age: Option<&str>) -> String {
-    let mut parts: Vec<&str> = Vec::with_capacity(3);
+pub fn meta_text(
+    source: &str,
+    via_server: bool,
+    server_label: &str,
+    exclusive: bool,
+    age: Option<&str>,
+) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(4);
     if !source.is_empty() {
         parts.push(source);
     }
@@ -162,6 +264,9 @@ pub fn meta_text(source: &str, via_server: bool, server_label: &str, age: Option
     }
     if parts.is_empty() {
         parts.push(LOCAL_SERVER_LABEL);
+    }
+    if exclusive {
+        parts.push("exclusive");
     }
     if let Some(age) = age {
         parts.push(age);
@@ -176,20 +281,24 @@ pub struct CardPaint {
     pub rect: Rect,
     /// Body reveal: 0.0 = collapsed to two lines, 1.0 = every line.
     pub expand_t: f32,
-    /// Lift the surface, as a hovered row does.
+    /// The pointer is over the card: a lighter fill, and the × key shows.
     pub hovered: bool,
-    /// Cursor position for the action buttons and close key, or `None` to
-    /// leave those out (stacked popup cards behind the front one).
+    /// Cursor position for the action keys and × key, or `None` to leave
+    /// those out (stacked popup cards behind the front one).
     pub controls: Option<(f32, f32)>,
-    /// Cast the popup drop shadow.
-    pub shadow: bool,
+    /// A toast stacked behind the front one, which casts a smaller shadow.
+    pub behind: bool,
 }
 
 /// Card geometry derived from its content and width.
 struct Layout {
+    kind: CardKind,
+    /// Left edge of the content box (where the icon goes).
     content_x: f32,
     text_x: f32,
     text_w: f32,
+    /// Width the title text may take (the badge and × room come off it).
+    title_w: f32,
     title_h: f32,
     body_line_h: f32,
     body_full_h: f32,
@@ -197,26 +306,36 @@ struct Layout {
     meta_h: f32,
     /// Width taken by the server icon (and its gap) before the metadata text.
     meta_icon_w: f32,
+    /// Height of the action row (0 without actions).
+    action_h: f32,
     has_body: bool,
     has_icon: bool,
 }
 
 impl Layout {
     fn new(list: &mut DrawList, s: &StyleResolver, view: &CardView, x: f32, w: f32) -> Self {
-        let content_x = x + PAD_X + PIP_W + GAP;
+        let kind = view.kind;
+        let [_, pad_r, _, pad_l] = kind.padding();
+        let content_x = x + BORDER + pad_l;
         let has_icon = view.icon_key.is_some();
-        let icon_space = if has_icon { ICON_DRAW + GAP } else { 0.0 };
-        let close_space = if view.closable {
-            GAP + close_key(s).outer_size(s)[0]
+        let icon_space = if has_icon { ICON_SIZE + ICON_GAP } else { 0.0 };
+        let text_x = content_x + icon_space;
+        let text_w = (x + w - BORDER - pad_r - text_x).max(1.0);
+
+        let badge_w = if view.ongoing {
+            BADGE_GAP + Badge::new(BadgeTone::Draft).width(list, s, ONGOING_BADGE)
         } else {
             0.0
         };
-        let text_x = content_x + icon_space;
-        let text_w = (x + w - PAD_X - close_space - text_x).max(1.0);
-
-        let title_h = list
-            .measure_block(&title_block(s, view.title, 0.0, 0.0, text_w))
+        let title_w = (text_w - TITLE_PAD_R - badge_w).max(1.0);
+        let title_text_h = list
+            .measure_block(&title_block(s, view.title, 0.0, 0.0, title_w))
             .1;
+        let title_h = if view.ongoing {
+            title_text_h.max(Badge::new(BadgeTone::Draft).height())
+        } else {
+            title_text_h
+        };
         let has_body = !view.message.trim().is_empty();
         let body_line_h = s.text_size(TextSize::Row) * BODY_LEADING;
         let body_full_h = if has_body {
@@ -227,7 +346,7 @@ impl Layout {
         };
         let body_lines = (body_full_h / body_line_h).round().max(1.0);
         let meta_icon_w = if view.via_server {
-            meta_icon_side(s) + META_ICON_GAP
+            META_SIZE + META_ICON_GAP
         } else {
             0.0
         };
@@ -240,16 +359,24 @@ impl Layout {
                 (text_w - meta_icon_w).max(1.0),
             ))
             .1;
+        let action_h = if view.actions.is_empty() {
+            0.0
+        } else {
+            ACTION_KEY_H
+        };
         Self {
+            kind,
             content_x,
             text_x,
             text_w,
+            title_w,
             title_h,
             body_line_h,
             body_full_h,
             body_lines,
             meta_h,
             meta_icon_w,
+            action_h,
             has_body,
             has_icon,
         }
@@ -269,31 +396,70 @@ impl Layout {
         (lines * self.body_line_h).min(self.body_full_h)
     }
 
-    fn text_h(&self, expand_t: f32) -> f32 {
-        let body = if self.has_body {
-            LINE_GAP + self.body_h(expand_t)
+    /// Space above the metadata line.
+    fn meta_gap(&self, expand_t: f32) -> f32 {
+        match self.kind {
+            CardKind::Toast => TEXT_GAP + EXPANDED_META_GAP * expand_t.clamp(0.0, 1.0),
+            CardKind::Center => TEXT_GAP,
+        }
+    }
+
+    /// Height of the metadata line plus the action row under it.
+    fn footer_h(&self) -> f32 {
+        let actions = if self.action_h > 0.0 {
+            TEXT_GAP + ACTION_MARGIN + self.action_h
         } else {
             0.0
         };
-        self.title_h + body + META_GAP + self.meta_h
+        self.meta_h + actions
     }
 
-    /// Height of the pip/icon/text block.
+    /// Height of the title, body and footer rows.
+    fn text_h(&self, expand_t: f32) -> f32 {
+        let body = if self.has_body {
+            TEXT_GAP + self.body_h(expand_t)
+        } else {
+            0.0
+        };
+        self.title_h + body + self.meta_gap(expand_t) + self.footer_h()
+    }
+
+    /// Height of the content box: the text column or the icon, whichever is
+    /// taller.
     fn content_h(&self, expand_t: f32) -> f32 {
-        let icon_h = if self.has_icon { ICON_DRAW } else { 0.0 };
+        let icon_h = if self.has_icon { ICON_SIZE } else { 0.0 };
         self.text_h(expand_t).max(icon_h)
+    }
+
+    /// The card's full height.
+    fn card_h(&self, expand_t: f32) -> f32 {
+        let [pad_t, _, pad_b, _] = self.kind.padding();
+        (BORDER * 2.0 + pad_t + pad_b + self.content_h(expand_t)).max(self.kind.min_height())
     }
 }
 
+/// Text of the badge an ongoing notification's title carries.
+const ONGOING_BADGE: &str = "ongoing";
+
+/// The design's carved text: a hard black edge one pixel above the glyphs.
+fn carve(block: TextBlock) -> TextBlock {
+    block.with_shadow(0, 0, 0, 128, 0.0, -1.0, 0.0)
+}
+
 fn title_block(s: &StyleResolver, text: &str, x: f32, y: f32, w: f32) -> TextBlock {
-    s.sans_block(text, x, y, TextSize::Menu, Ink::Emph)
-        .with_max_width(w)
-        .with_ellipsis()
+    let size = s.text_size(TextSize::Menu);
+    carve(
+        s.sans_block(text, x, y, TextSize::Menu, Ink::Title)
+            .with_weight(Weight::MEDIUM)
+            .with_line_height(size * TITLE_LEADING)
+            .with_max_width(w)
+            .with_ellipsis(),
+    )
 }
 
 fn body_block(s: &StyleResolver, text: &str, x: f32, y: f32, w: f32) -> TextBlock {
     let size = s.text_size(TextSize::Row);
-    s.sans_block(text, x, y, TextSize::Row, Ink::Glyph)
+    s.sans_block(text, x, y, TextSize::Row, Ink::Row)
         .with_line_height(size * BODY_LEADING)
         .with_max_width(w)
         .with_wrap(WrapMode::WordOrGlyph)
@@ -301,88 +467,149 @@ fn body_block(s: &StyleResolver, text: &str, x: f32, y: f32, w: f32) -> TextBloc
 
 fn meta_block(s: &StyleResolver, text: &str, x: f32, y: f32, w: f32) -> TextBlock {
     s.mono_block(text, x, y, TextSize::Meta, Ink::Muted)
+        .with_size(META_SIZE)
+        .with_line_height(META_SIZE * META_LEADING)
         .with_max_width(w)
         .with_ellipsis()
 }
 
-/// Side of the server icon on the metadata line: the line's own text size.
-fn meta_icon_side(s: &StyleResolver) -> f32 {
-    s.text_size(TextSize::Meta)
+fn close_key() -> IconKey {
+    IconKey::new(PhosphorIcon::X, CLOSE_SIZE).tone(Tone::Ghost)
 }
 
-fn close_key(s: &StyleResolver) -> IconKey {
-    IconKey::new(PhosphorIcon::X, IconKey::header_size(s)).tone(Tone::Ghost)
+/// The style keys on cards and the center header are drawn under: the
+/// design's small key (`height` includes the 2 px travel), and a darker red
+/// face for a failed action.
+pub(crate) fn key_overlay(height: f32) -> StyleOverlay {
+    let mut overlay = StyleOverlay::new();
+    overlay
+        .set(StyleKey::FontSize, StyleValue::Scalar(KEY_FONT))
+        .set(StyleKey::KeyPadX, StyleValue::Scalar(KEY_PAD_X))
+        .set(StyleKey::ButtonHeight, StyleValue::Scalar(height));
+    for (key, l, c) in [
+        (StyleKey::DangerFaceTop, 0.42, 0.09),
+        (StyleKey::DangerFaceBottom, 0.34, 0.08),
+        (StyleKey::DangerFaceTopHover, 0.46, 0.1),
+        (StyleKey::DangerFaceBottomHover, 0.38, 0.09),
+        (StyleKey::DangerFaceTopPressed, 0.38, 0.08),
+        (StyleKey::DangerFaceBottomPressed, 0.31, 0.07),
+    ] {
+        overlay.set(key, StyleValue::Color(oklch(l, c, 25.0, 1.0)));
+    }
+    overlay.set(StyleKey::OnDanger, StyleValue::Color(hex(0xfdeaea)));
+    overlay
 }
 
-fn action_button(action: &CardAction) -> Button {
+/// The busy dots on a running action's key, in the muted ink rather than the
+/// accent.
+fn busy_overlay(theme: &Theme) -> StyleOverlay {
+    let mut overlay = StyleOverlay::new();
+    let muted = StyleResolver::new(theme).ink(Ink::Muted);
+    overlay.set(StyleKey::Accent, StyleValue::Color(muted));
+    overlay
+}
+
+fn is_running(view: &CardView) -> bool {
+    view.actions
+        .iter()
+        .any(|action| action.state == Some(ActionState::Loading))
+}
+
+fn action_button(action: &CardAction, running: bool) -> Button {
     let button = Button::new(action.label);
     match action.state {
-        Some(ActionState::Loading | ActionState::Disabled) => button.enabled(false),
+        // The running key stays down and shows busy dots instead of its label.
+        Some(ActionState::Loading) => Button::new("").held(true),
+        Some(ActionState::Disabled) => button.enabled(false),
+        // While one action runs, the others wait.
+        _ if running => button.enabled(false),
         // A failed action stays clickable (a retry), in the danger tone.
         Some(ActionState::Error) => button.tone(Tone::Danger),
         _ => button,
     }
 }
 
-/// The card surface: Forge's toast chrome with an opaque fill. Popup cards
-/// overlap by design, so text from a card behind must not show through.
-fn card_surface(theme: &Theme, hovered: bool) -> QuadStyle {
-    let mut surface = theme.chrome.toast.surface;
-    let base = [theme.panel[0], theme.panel[1], theme.panel[2], 1.0];
-    let fill = if hovered {
-        let lift = theme.row_hover;
-        let a = lift[3];
-        [
-            base[0] * (1.0 - a) + lift[0] * a,
-            base[1] * (1.0 - a) + lift[1] * a,
-            base[2] * (1.0 - a) + lift[2] * a,
-            1.0,
-        ]
-    } else {
-        base
-    };
-    surface.background = Background::Solid(fill);
-    surface
+/// The card's surface: the gradient fill inside the hairline border.
+fn card_surface(kind: CardKind, hovered: bool) -> QuadStyle {
+    QuadStyle {
+        background: kind.fill(hovered),
+        border_widths: EdgeWidths::uniform(BORDER),
+        border_color: hex(0x030405),
+        corner_radii: CornerRadii::uniform(RADIUS),
+    }
+}
+
+fn black(alpha: f32) -> [f32; 4] {
+    rgba8([0, 0, 0], alpha)
+}
+
+fn white(alpha: f32) -> [f32; 4] {
+    rgba8([255, 255, 255], alpha)
+}
+
+fn shadow(x: f32, y: f32, blur: f32, color: [f32; 4], inset: bool) -> BoxShadow {
+    BoxShadow {
+        offset: [x, y],
+        blur,
+        spread: 0.0,
+        color,
+        inset,
+    }
 }
 
 /// The popup drop shadow (see [`SHADOW_BLUR`]).
-pub fn popup_shadow(theme: &Theme) -> BoxShadow {
-    let mut shadow = theme.chrome.toast.shadow;
-    shadow.blur = SHADOW_BLUR;
-    shadow.offset = [0.0, SHADOW_Y];
-    shadow
+pub fn popup_shadow() -> BoxShadow {
+    shadow(0.0, SHADOW_Y, SHADOW_BLUR, black(0.7), false)
 }
 
-/// Paint a surface with no shadow (indicator chips, the center's cards when
-/// they sit on the panel).
-fn paint_surface(
+/// The shadows a card casts. A front toast wears the sheet shadow (outer
+/// drops, a top highlight and a bottom shade); a toast stacked behind it a
+/// single soft drop (the design's `0 4px 12px`, tightened like
+/// [`popup_shadow`]); a center card the design's small drop.
+fn card_shadows(kind: CardKind, behind: bool) -> Vec<BoxShadow> {
+    match (kind, behind) {
+        (CardKind::Toast, false) => vec![
+            popup_shadow(),
+            shadow(0.0, 2.0, 6.0, black(0.5), false),
+            // The sheet's .12 highlight under the toast's own .06.
+            shadow(0.0, 1.0, 0.0, white(0.17), true),
+            shadow(0.0, -1.0, 0.0, black(0.5), true),
+        ],
+        (CardKind::Toast, true) => vec![
+            shadow(0.0, SHADOW_Y, SHADOW_BLUR, black(0.5), false),
+            shadow(0.0, 1.0, 0.0, white(0.05), true),
+        ],
+        (CardKind::Center, _) => vec![
+            shadow(0.0, 2.0, 6.0, black(0.55), false),
+            shadow(0.0, 1.0, 0.0, white(0.06), true),
+        ],
+    }
+}
+
+/// The area a card at `rect` paints, its shadows included.
+fn card_ink_rect(kind: CardKind, behind: bool, rect: Rect) -> Rect {
+    card_shadows(kind, behind)
+        .iter()
+        .fold(rect, |ink, shadow| ink.union(shadow.ink_rect(rect)))
+}
+
+/// Paint a surface with its shadows, recording `content` between the
+/// background and the border.
+pub(crate) fn paint_surface(
     list: &mut DrawList,
     rect: Rect,
     surface: QuadStyle,
     shadows: &[BoxShadow],
-    theme: &Theme,
     content: impl FnOnce(&mut DrawList),
 ) {
-    let padding_box = rect.inset(surface.border_widths.left);
-    // Forge's toast chrome pads its line slots with zero-thickness
-    // placeholders, which the draw list would record as dropped primitives.
-    let lines: Vec<StructuralLine> = theme
-        .chrome
-        .toast
-        .lines
-        .iter()
-        .copied()
-        .filter(|line| line.style.thickness > 0.0)
-        .collect();
-    let mut painter = SurfacePainter::new(
-        list,
-        rect,
-        padding_box,
-        surface.corner_radii,
-        surface,
-        shadows,
-        &lines,
+    let padding_box = Rect::new(
+        rect.x + surface.border_widths.left,
+        rect.y + surface.border_widths.top,
+        (rect.width - surface.border_widths.left - surface.border_widths.right).max(0.0),
+        (rect.height - surface.border_widths.top - surface.border_widths.bottom).max(0.0),
     );
+    let radii = surface.corner_radii;
+    let mut painter = SurfacePainter::new(list, rect, padding_box, radii, surface, shadows, &[]);
     painter.paint_pre_content();
     content(painter.draw_list());
     painter.paint_post_content();
@@ -397,16 +624,7 @@ pub fn card_height(
     expand_t: f32,
 ) -> f32 {
     let s = StyleResolver::new(theme);
-    let layout = Layout::new(list, &s, view, 0.0, w);
-    PAD_Y * 2.0 + layout.content_h(expand_t) + action_row_h(&s, view)
-}
-
-fn action_row_h(s: &StyleResolver, view: &CardView) -> f32 {
-    if view.actions.is_empty() {
-        0.0
-    } else {
-        ACTION_GAP_Y + s.scalar(StyleKey::ButtonHeight)
-    }
+    Layout::new(list, &s, view, 0.0, w).card_h(expand_t)
 }
 
 /// Whether the body is longer than the collapsed two lines (so hovering the
@@ -416,33 +634,43 @@ pub fn message_overflows(list: &mut DrawList, theme: &Theme, view: &CardView, w:
     Layout::new(list, &s, view, 0.0, w).overflows()
 }
 
-/// Rects of the card's action buttons, in action order, for a card drawn at
-/// `rect`. Shared by drawing and click handling.
+/// Rects of the card's action keys, in action order, for a card drawn at
+/// `rect`: a row along the bottom of the text column. Shared by drawing and
+/// click handling.
 pub fn action_rects(list: &mut DrawList, theme: &Theme, view: &CardView, rect: Rect) -> Vec<Rect> {
-    let s = StyleResolver::new(theme);
-    let button_h = s.scalar(StyleKey::ButtonHeight);
-    let y = rect.bottom() - PAD_Y - button_h;
-    let mut x = rect.x + PAD_X + PIP_W + GAP;
+    let overlay = key_overlay(ACTION_KEY_H);
+    let s = StyleResolver::with_overlay(theme, &overlay);
+    let layout = Layout::new(list, &s, view, rect.x, rect.width);
+    let [_, _, pad_b, _] = view.kind.padding();
+    let y = rect.bottom() - BORDER - pad_b - ACTION_KEY_H;
+    let mut x = layout.text_x;
     view.actions
         .iter()
         .map(|action| {
-            let w = action_button(action).intrinsic_size(list, &s).0;
-            let r = Rect::new(x, y, w, button_h);
+            let label_w = Button::new(action.label).intrinsic_size(list, &s).0;
+            let w = if action.state == Some(ActionState::Loading) {
+                label_w.max(LOADING_KEY_MIN_W)
+            } else {
+                label_w
+            };
+            let r = Rect::new(x, y, w, ACTION_KEY_H);
             x += w + ACTION_GAP_X;
             r
         })
         .collect()
 }
 
-/// Rect of the close key on a card drawn at `rect`, or `None` when the card
-/// has none.
-pub fn close_rect(theme: &Theme, view: &CardView, rect: Rect) -> Option<Rect> {
-    if !view.closable {
-        return None;
-    }
+/// Rect of the × key on a card drawn at `rect`: its top-right corner, 5 px
+/// in. The key only shows (and only takes clicks) while the card is hovered.
+pub fn close_rect(theme: &Theme, rect: Rect) -> Rect {
     let s = StyleResolver::new(theme);
-    let [w, h] = close_key(&s).outer_size(&s);
-    Some(Rect::new(rect.right() - PAD_X - w, rect.y + PAD_Y, w, h))
+    let [w, h] = close_key().outer_size(&s);
+    Rect::new(
+        rect.right() - BORDER - CLOSE_INSET - w,
+        rect.y + BORDER + CLOSE_INSET,
+        w,
+        h,
+    )
 }
 
 /// Draw one card.
@@ -450,41 +678,54 @@ pub fn draw_card(list: &mut DrawList, theme: &Theme, view: &CardView, paint: Car
     let s = StyleResolver::new(theme);
     let rect = paint.rect;
     let layout = Layout::new(list, &s, view, rect.x, rect.width);
-    let shadow = popup_shadow(theme);
-    let shadows: &[BoxShadow] = if paint.shadow {
-        std::slice::from_ref(&shadow)
-    } else {
-        &[]
-    };
+    let [pad_t, _, pad_b, _] = view.kind.padding();
+    let shadows = card_shadows(view.kind, paint.behind);
 
     paint_surface(
         list,
         rect,
-        card_surface(theme, paint.hovered),
-        shadows,
-        theme,
+        card_surface(view.kind, paint.hovered),
+        &shadows,
         |list| {
-            let top = rect.y + PAD_Y;
-            let content_h = layout.content_h(paint.expand_t);
-            // The pip runs beside the content, a pixel below its top.
+            // The status bar runs the full height of the padding box.
             list.quad(
-                rect.x + PAD_X,
-                top + 1.0,
-                PIP_W,
-                (content_h - 1.0).max(1.0),
-                s.color(view.severity.style_key()),
+                rect.x + BORDER,
+                rect.y + BORDER,
+                STATUS_BAR_W,
+                (rect.height - BORDER * 2.0).max(1.0),
+                status_color(theme, view.severity),
             );
 
+            let top = rect.y + BORDER + pad_t;
             if let Some(key) = &view.icon_key {
-                list.icon(key, layout.content_x, top, ICON_DRAW, ICON_DRAW);
+                list.icon(key, layout.content_x, top, ICON_SIZE, ICON_SIZE);
             }
 
             let mut y = top;
-            list.text(title_block(&s, view.title, layout.text_x, y, layout.text_w));
+            list.text(title_block(
+                &s,
+                view.title,
+                layout.text_x,
+                y,
+                layout.title_w,
+            ));
+            if view.ongoing {
+                let title_w = list
+                    .measure_block(&title_block(&s, view.title, 0.0, 0.0, layout.title_w))
+                    .0;
+                let badge = Badge::new(BadgeTone::Draft);
+                badge.draw(
+                    list,
+                    &s,
+                    layout.text_x + title_w + BADGE_GAP,
+                    y + (layout.title_h - badge.height()) * 0.5,
+                    ONGOING_BADGE,
+                );
+            }
             y += layout.title_h;
 
             if layout.has_body {
-                y += LINE_GAP;
+                y += TEXT_GAP;
                 // One wrapped block, clipped to the animated reveal height.
                 let body_h = layout.body_h(paint.expand_t);
                 list.push_clip_viewport(Rect::new(layout.text_x, y, layout.text_w, body_h));
@@ -499,11 +740,19 @@ pub fn draw_card(list: &mut DrawList, theme: &Theme, view: &CardView, paint: Car
                 y += body_h;
             }
 
-            y += META_GAP;
+            y += layout.meta_gap(paint.expand_t);
+            if view.kind.pins_meta() {
+                let bottom = rect.bottom() - BORDER - pad_b;
+                y = y.max(bottom - layout.footer_h());
+            }
             if view.via_server {
-                let side = meta_icon_side(&s);
                 list.phosphor_icon(
-                    Rect::new(layout.text_x, y + (layout.meta_h - side) / 2.0, side, side),
+                    Rect::new(
+                        layout.text_x,
+                        y + (layout.meta_h - META_SIZE) / 2.0,
+                        META_SIZE,
+                        META_SIZE,
+                    ),
                     PhosphorIcon::HardDrives,
                     s.ink(Ink::Muted),
                 );
@@ -522,7 +771,7 @@ pub fn draw_card(list: &mut DrawList, theme: &Theme, view: &CardView, paint: Car
         return;
     };
     let actions = action_rects(list, theme, view, rect);
-    let close = close_rect(theme, view, rect);
+    let close = paint.hovered.then(|| close_rect(theme, rect));
     if actions.is_empty() && close.is_none() {
         return;
     }
@@ -533,13 +782,38 @@ pub fn draw_card(list: &mut DrawList, theme: &Theme, view: &CardView, paint: Car
     };
     let mut focus = FocusState::new();
     let (screen_w, screen_h) = (rect.right(), rect.bottom());
-    let mut ctx = DrawContext::new(list, &mut focus, theme, &input, screen_w, screen_h);
-    for (action, r) in view.actions.iter().zip(actions) {
-        action_button(action).draw(r, &mut ctx);
+    let overlay = key_overlay(ACTION_KEY_H);
+    let mut ctx =
+        DrawContext::new(list, &mut focus, theme, &input, screen_w, screen_h).with_style(&overlay);
+    let running = is_running(view);
+    for (action, r) in view.actions.iter().zip(&actions) {
+        action_button(action, running).draw(*r, &mut ctx);
     }
     if let Some(r) = close {
-        close_key(&StyleResolver::new(theme)).draw(r, &mut ctx);
+        close_key().draw(r, &mut ctx);
     }
+    // Busy dots on the face of a running action's (held) key.
+    let busy = busy_overlay(theme);
+    let busy_s = StyleResolver::with_overlay(theme, &busy);
+    let travel = busy_s.scalar(StyleKey::Travel);
+    for (action, r) in view.actions.iter().zip(&actions) {
+        if action.state == Some(ActionState::Loading) {
+            let center = (
+                r.x + r.width * 0.5,
+                r.y + travel + (r.height - travel) * 0.5,
+            );
+            wgpu_gameui::dots(list, &busy_s, center, busy_phase());
+        }
+    }
+}
+
+/// Phase of the busy dots' one-second pulse, from the wall clock so every
+/// frame picks up where the last left off.
+fn busy_phase() -> f32 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    (now.as_millis() % 1000) as f32 / 1000.0
 }
 
 /// Scale factor for a card at the given stack index. Index 0 = topmost = 1.0.
@@ -555,11 +829,11 @@ fn stack_y(front_height: f32, card_height: f32, stack_index: f32) -> f32 {
     peek_offset.max(front_height + peek_offset - card_height)
 }
 
-fn overflow_indicator_label(total: usize) -> Option<String> {
+fn overflow_label(total: usize) -> Option<String> {
     (total > MAX_VISIBLE).then(|| format!("{total} notifications total"))
 }
 
-fn ongoing_indicator_label(count: usize) -> Option<String> {
+fn ongoing_label(count: usize) -> Option<String> {
     (count > 0).then(|| {
         format!(
             "{count} ongoing notification{}",
@@ -568,11 +842,11 @@ fn ongoing_indicator_label(count: usize) -> Option<String> {
     })
 }
 
-/// Vertical origin for popup cards: the margin, plus the ongoing-center
-/// indicator when there is one.
+/// Vertical origin for popup cards: the margin, plus the ongoing label when
+/// there is one.
 pub fn popup_cards_y(ongoing_count: usize) -> f32 {
     if ongoing_count > 0 {
-        MARGIN + INDICATOR_H + INDICATOR_GAP
+        MARGIN + LABEL_H + LABEL_GAP
     } else {
         MARGIN
     }
@@ -595,27 +869,20 @@ pub fn popup_front_rect(
     )
 }
 
-/// Draw a small centred indicator chip (the ongoing / overflow labels) with
-/// its top at `y`, in its own popup layer.
-fn draw_indicator(layers: &mut LayerStack, theme: &Theme, name: &str, label: &str, y: f32) {
+/// Draw a stack label (the ongoing / overflow counts): plain muted text,
+/// centred over the cards, its padded box's top at `y`, in its own layer.
+fn draw_label(layers: &mut LayerStack, theme: &Theme, name: &str, label: &str, y: f32) {
     let s = StyleResolver::new(theme);
-    let text_w = s.mono_width(layers.base_mut(), label, TextSize::Meta);
-    let w = (text_w + INDICATOR_PAD_X * 2.0).min(CARD_W);
-    let rect = Rect::new(MARGIN + (CARD_W - w) * 0.5, y, w, INDICATOR_H);
+    let rect = Rect::new(MARGIN, y, CARD_W, LABEL_H);
     layers.push_popup(rect);
     let list = layers.current_mut();
     list.push_debug_scope_rect(name, rect);
-    paint_surface(list, rect, card_surface(theme, false), &[], theme, |list| {
-        let block = s.mono_block(label, 0.0, 0.0, TextSize::Meta, Ink::Body2);
-        let text_h = list.measure_block(&block).1;
-        list.text(s.mono_block(
-            label,
-            rect.x + INDICATOR_PAD_X,
-            y + (INDICATOR_H - text_h) * 0.5,
-            TextSize::Meta,
-            Ink::Body2,
-        ));
-    });
+    list.text(
+        s.sans_block(label, rect.x, y + LABEL_PAD, TextSize::Row, Ink::Muted)
+            .with_line_height(LABEL_LINE_H)
+            .with_max_width(CARD_W)
+            .with_align(wgpu_gameui::TextAlign::Center),
+    );
     list.pop_debug_scope();
     layers.pop_layer();
 }
@@ -624,7 +891,7 @@ fn draw_indicator(layers: &mut LayerStack, theme: &Theme, name: &str, label: &st
 ///
 /// This is shared by the live window and headless tests so validation and
 /// screenshots exercise exactly the geometry presented to users. `cursor` is
-/// the pointer in window coordinates; it drives the front card's button hover.
+/// the pointer in window coordinates; it drives the front card's key hover.
 #[allow(clippy::too_many_arguments)]
 pub fn build_popup_frame(
     layers: &mut LayerStack,
@@ -638,8 +905,8 @@ pub fn build_popup_frame(
 ) -> f32 {
     layers.clear();
     let cards_y = popup_cards_y(ongoing_count);
-    if let Some(label) = ongoing_indicator_label(ongoing_count) {
-        draw_indicator(layers, theme, "popup.ongoing_indicator", &label, MARGIN);
+    if let Some(label) = ongoing_label(ongoing_count) {
+        draw_label(layers, theme, "popup.ongoing_label", &label, MARGIN);
     }
 
     let count = notifications.len().min(MAX_VISIBLE);
@@ -651,14 +918,13 @@ pub fn build_popup_frame(
     let mut bottom = if count > 0 {
         cards_y + front_height
     } else {
-        cards_y - INDICATOR_GAP
+        cards_y - LABEL_GAP
     };
 
     // A DrawList groups primitives by render pass (all geometry, then all text),
     // so cards that overlap cannot share one list: text from a rear card would be
     // painted after the foreground card's background. Give each card a complete
     // layer so gameui composites background + icon + text before the next card.
-    let shadow = popup_shadow(theme);
     for index in (0..count).rev() {
         let notification = &notifications[index];
         let view = &views[index];
@@ -673,7 +939,7 @@ pub fn build_popup_frame(
         bottom = bottom.max(y + card_h);
 
         let rect = Rect::new(card_x, y, card_w, card_h);
-        let ink = rect.union(shadow.ink_rect(rect));
+        let ink = card_ink_rect(view.kind, !is_front, rect);
         layers.push_popup(ink);
         let list = layers.current_mut();
         list.push_debug_scope_rect(format!("popup.card.{}", notification.id), ink);
@@ -686,17 +952,17 @@ pub fn build_popup_frame(
                 expand_t,
                 hovered: is_front && topmost_hovered,
                 controls: is_front.then_some(cursor),
-                shadow: true,
+                behind: !is_front,
             },
         );
         list.pop_debug_scope();
         layers.pop_layer();
     }
 
-    if let Some(label) = overflow_indicator_label(notifications.len()) {
-        let y = bottom + INDICATOR_GAP;
-        draw_indicator(layers, theme, "popup.overflow_indicator", &label, y);
-        bottom = y + INDICATOR_H;
+    if let Some(label) = overflow_label(notifications.len()) {
+        let y = bottom + LABEL_GAP;
+        draw_label(layers, theme, "popup.overflow_label", &label, y);
+        bottom = y + LABEL_H;
     }
 
     bottom + MARGIN
@@ -780,7 +1046,9 @@ mod tests {
     fn popup_collapsed_and_expanded_long_message_are_layout_clean() {
         let notifications = [notification(
             1,
-            "A long notification message that wraps over several lines so both the collapsed viewport and the fully expanded frame are validated.",
+            // Long enough that the expanded card outgrows a toast's resting
+            // height.
+            &"A long notification message that wraps over several lines so both the collapsed viewport and the fully expanded frame are validated. ".repeat(3),
             &[],
         )];
         let (_, collapsed) = validate(&notifications, 0.0);
@@ -811,12 +1079,12 @@ mod tests {
         let (mut layers, height) = validate(&notifications, 0.0);
         let report =
             DebugReport::measured_layers(&mut layers, Rect::new(0.0, 0.0, FRAME_W, height.ceil()));
-        let indicator = report
-            .node("popup.overflow_indicator")
-            .expect("overflow indicator should be present");
-        assert!(indicator.bounds.y >= height - MARGIN - INDICATOR_H);
+        let label = report
+            .node("popup.overflow_label")
+            .expect("overflow label should be present");
+        assert!(label.bounds.y >= height - MARGIN - LABEL_H);
         assert_eq!(
-            overflow_indicator_label(notifications.len()).as_deref(),
+            overflow_label(notifications.len()).as_deref(),
             Some("7 notifications total")
         );
     }
@@ -828,12 +1096,9 @@ mod tests {
         let report =
             DebugReport::measured_layers(&mut layers, Rect::new(0.0, 0.0, FRAME_W, height.ceil()));
         report.assert_clean();
-        assert!(report.node("popup.ongoing_indicator").is_some());
-        assert_eq!(
-            ongoing_indicator_label(1).as_deref(),
-            Some("1 ongoing notification")
-        );
-        assert!(height > INDICATOR_H);
+        assert!(report.node("popup.ongoing_label").is_some());
+        assert_eq!(ongoing_label(1).as_deref(), Some("1 ongoing notification"));
+        assert!(height > LABEL_H);
     }
 
     #[test]
@@ -854,15 +1119,12 @@ mod tests {
             DebugReport::measured_layers(&mut layers, Rect::new(0.0, 0.0, FRAME_W, height.ceil()));
         report.assert_clean();
         // The card's own rect (its layer also covers the shadow) starts
-        // below the indicator chip.
+        // below the label.
         let view = CardView::popup(&notifications[0]);
         let card = popup_front_rect(layers.base_mut(), &Theme::forge(), &view, 2, 0.0);
-        let indicator = report.node("popup.ongoing_indicator").unwrap().bounds;
-        assert!(card.y >= indicator.bottom() + INDICATOR_GAP);
-        assert_eq!(
-            ongoing_indicator_label(2).as_deref(),
-            Some("2 ongoing notifications")
-        );
+        let label = report.node("popup.ongoing_label").unwrap().bounds;
+        assert!(card.y >= label.bottom() + LABEL_GAP);
+        assert_eq!(ongoing_label(2).as_deref(), Some("2 ongoing notifications"));
     }
 
     #[test]
@@ -873,8 +1135,8 @@ mod tests {
         let (mut layers, height) = validate(&notifications, 0.0);
         let report =
             DebugReport::measured_layers(&mut layers, Rect::new(0.0, 0.0, FRAME_W, height.ceil()));
-        assert!(report.node("popup.overflow_indicator").is_none());
-        assert_eq!(overflow_indicator_label(notifications.len()), None);
+        assert!(report.node("popup.overflow_label").is_none());
+        assert_eq!(overflow_label(notifications.len()), None);
     }
 
     #[test]
@@ -909,23 +1171,45 @@ mod tests {
 
     #[test]
     fn overlapping_popup_cards_have_opaque_backgrounds() {
-        let theme = Theme::forge();
-        for hovered in [false, true] {
-            match card_surface(&theme, hovered).background {
-                Background::Solid(c) => assert_eq!(c[3], 1.0),
-                other => panic!("expected a solid card fill, got {other:?}"),
+        for kind in [CardKind::Toast, CardKind::Center] {
+            for hovered in [false, true] {
+                match card_surface(kind, hovered).background {
+                    Background::LinearGradient { start, end, .. } => {
+                        assert_eq!(start[3], 1.0);
+                        assert_eq!(end[3], 1.0);
+                    }
+                    other => panic!("expected a gradient card fill, got {other:?}"),
+                }
             }
         }
     }
 
     #[test]
     fn popup_shadow_fits_inside_the_window_margin() {
-        let shadow = popup_shadow(&Theme::forge());
         let card = Rect::new(MARGIN, MARGIN, CARD_W, 80.0);
-        let ink = shadow.ink_rect(card);
-        assert!(ink.x >= 0.0 && ink.y >= 0.0, "{ink:?}");
-        assert!(ink.right() <= POPUP_W, "{ink:?}");
-        assert!(ink.bottom() <= card.bottom() + MARGIN, "{ink:?}");
+        for behind in [false, true] {
+            let ink = card_ink_rect(CardKind::Toast, behind, card);
+            assert!(ink.x >= 0.0 && ink.y >= 0.0, "{ink:?}");
+            assert!(ink.right() <= POPUP_W, "{ink:?}");
+            assert!(ink.bottom() <= card.bottom() + MARGIN, "{ink:?}");
+        }
+    }
+
+    #[test]
+    fn toasts_keep_their_resting_height_and_center_cards_fit_content() {
+        let theme = Theme::forge();
+        let notification = notification(1, "Short", &[]);
+        let mut list = DrawList::with_font_system(shared_font_system());
+        let toast = CardView::popup(&notification);
+        assert_eq!(
+            card_height(&mut list, &theme, &toast, CARD_W, 0.0),
+            TOAST_MIN_H
+        );
+        let center = CardView {
+            kind: CardKind::Center,
+            ..toast
+        };
+        assert!(card_height(&mut list, &theme, &center, CARD_W, 0.0) < TOAST_MIN_H);
     }
 
     #[test]
@@ -937,7 +1221,7 @@ mod tests {
         let rect = popup_front_rect(&mut list, &theme, &view, 0, 0.0);
         let actions = action_rects(&mut list, &theme, &view, rect);
         assert_eq!(actions.len(), 2);
-        let close = close_rect(&theme, &view, rect).expect("cards with actions are closable");
+        let close = close_rect(&theme, rect);
         for r in actions.iter().chain(std::iter::once(&close)) {
             assert!(
                 r.x >= rect.x && r.right() <= rect.right(),
@@ -953,11 +1237,56 @@ mod tests {
     }
 
     #[test]
-    fn action_less_cards_have_no_close_key() {
-        let notification = notification(1, "Body", &[]);
-        let view = CardView::popup(&notification);
-        let rect = Rect::new(0.0, 0.0, CARD_W, 60.0);
-        assert!(close_rect(&Theme::forge(), &view, rect).is_none());
+    fn every_card_shows_its_close_key_only_while_hovered() {
+        let theme = Theme::forge();
+        let no_actions: &[&str] = &[];
+        for actions in [no_actions, &["Open"]] {
+            let mut local = notification(1, "Body", actions);
+            local.server_key = LOCAL_SERVER_KEY.to_string();
+            local.server_label = LOCAL_SERVER_LABEL.to_string();
+            let view = CardView::popup(&local);
+            for hovered in [false, true] {
+                let mut list = DrawList::with_font_system(shared_font_system());
+                let rect = popup_front_rect(&mut list, &theme, &view, 0, 0.0);
+                draw_card(
+                    &mut list,
+                    &theme,
+                    &view,
+                    CardPaint {
+                        rect,
+                        expand_t: 0.0,
+                        hovered,
+                        controls: Some(AWAY),
+                        behind: false,
+                    },
+                );
+                assert_eq!(list.icons_msdf.len(), usize::from(hovered));
+            }
+        }
+    }
+
+    #[test]
+    fn only_cards_with_nothing_to_act_on_dismiss_on_a_body_click() {
+        let plain = notification(1, "Body", &[]);
+        assert!(CardView::popup(&plain).body_click_dismisses());
+        let actionable = notification(2, "Body", &["Open"]);
+        let mut view = CardView::popup(&actionable);
+        assert!(!view.body_click_dismisses());
+        view.actions[0].state = Some(ActionState::Disabled);
+        assert!(view.body_click_dismisses());
+    }
+
+    #[test]
+    fn a_running_action_key_is_wide_enough_for_its_busy_dots() {
+        let theme = Theme::forge();
+        let mut running = notification(1, "Body", &["Go", "Snooze"]);
+        running.action_states = vec![ActionState::Loading, ActionState::Idle];
+        let view = CardView::popup(&running);
+        let mut list = DrawList::with_font_system(shared_font_system());
+        let rect = popup_front_rect(&mut list, &theme, &view, 0, 0.0);
+        let keys = action_rects(&mut list, &theme, &view, rect);
+        assert!(keys[0].width >= LOADING_KEY_MIN_W);
+        assert!(keys[0].right() < keys[1].x);
     }
 
     #[test]
@@ -987,12 +1316,19 @@ mod tests {
         assert!(!via_server("", LOCAL_SERVER_LABEL));
         assert!(!via_server("", ""));
 
-        assert_eq!(meta_text("sso", true, "home", None), "sso · home");
-        assert_eq!(meta_text("sso", false, "local", None), "sso");
-        assert_eq!(meta_text("", true, "home", Some("5m ago")), "home · 5m ago");
+        assert_eq!(meta_text("sso", true, "home", false, None), "sso · home");
+        assert_eq!(meta_text("sso", false, "local", false, None), "sso");
         assert_eq!(
-            meta_text("", false, "local", Some("just now")),
+            meta_text("", true, "home", false, Some("5m ago")),
+            "home · 5m ago"
+        );
+        assert_eq!(
+            meta_text("", false, "local", false, Some("just now")),
             "local · just now"
+        );
+        assert_eq!(
+            meta_text("ci", true, "home", true, Some("2 min ago")),
+            "ci · home · exclusive · 2 min ago"
         );
     }
 
@@ -1028,7 +1364,7 @@ mod tests {
                     expand_t: 0.0,
                     hovered: false,
                     controls: None,
-                    shadow: false,
+                    behind: false,
                 },
             );
             assert_eq!(list.icons_msdf.len(), icons);

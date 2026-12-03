@@ -635,22 +635,20 @@ impl App {
                 card::popup_front_rect(list, theme, &view, ongoing_count, ease(self.expand_t));
             let (cx, cy) = (cx as f32, cy as f32);
 
-            if view.actions.is_empty() {
-                // No actions: a click anywhere on the card dismisses it.
-                if rect.contains(cx, cy) {
-                    ClickHit::Dismiss(id)
-                } else {
-                    ClickHit::None
-                }
-            } else if card::close_rect(theme, &view, rect).is_some_and(|r| r.contains(cx, cy)) {
-                // Cards with actions dismiss only via their X button…
+            if !rect.contains(cx, cy) {
+                ClickHit::None
+            } else if card::close_rect(theme, rect).contains(cx, cy) {
+                // Every card dismisses through its × key (shown on hover)…
                 ClickHit::Dismiss(id)
             } else if let Some(idx) = card::action_rects(list, theme, &view, rect)
                 .iter()
                 .position(|r| r.contains(cx, cy))
             {
-                // …or fire an action button. A body click does nothing.
+                // …fires an action through its keys…
                 ClickHit::Action(id, idx)
+            } else if view.body_click_dismisses() {
+                // …and, with nothing to act on, dismisses on a body click.
+                ClickHit::Dismiss(id)
             } else {
                 ClickHit::None
             }
@@ -697,6 +695,13 @@ impl App {
                 Some(a) => a.clone(),
                 None => return,
             };
+            // One action at a time: while one runs, the others wait (their
+            // keys are drawn disabled).
+            if n.action_states
+                .contains(&notification::ActionState::Loading)
+            {
+                return;
+            }
             if let Some(s) = n.action_states.get_mut(idx) {
                 *s = notification::ActionState::Loading;
             }
@@ -979,7 +984,7 @@ impl App {
                 center::CenterClick::Action(id, idx) => {
                     self.execute_action(id, idx);
                 }
-                center::CenterClick::CardBody(id) => {
+                center::CenterClick::Dismiss(id) => {
                     self.store.write().unwrap().remove(id);
                     self.update_tray_icon();
                     self.needs_redraw = true;
@@ -1418,7 +1423,7 @@ impl App {
             // The widgets read hover from the cursor themselves; this only
             // decides whether a cursor move needs a redraw.
             let dismiss_hovered =
-                card::close_rect(&theme, &view, rect).is_some_and(|r| r.contains(cx, cy));
+                topmost_hovered && card::close_rect(&theme, rect).contains(cx, cy);
             let hovered_action = if dismiss_hovered {
                 None
             } else {
@@ -1431,6 +1436,15 @@ impl App {
             }
             self.hovered_action = hovered_action;
             self.dismiss_hovered = dismiss_hovered;
+
+            // A running action's busy dots animate.
+            if view
+                .actions
+                .iter()
+                .any(|a| a.state == Some(notification::ActionState::Loading))
+            {
+                self.needs_redraw = true;
+            }
 
             // Sync expanded flag so is_expired() respects hover-expand
             if let Some(n) = self.queue.get_mut(first_id) {
