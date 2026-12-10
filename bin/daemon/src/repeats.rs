@@ -95,6 +95,29 @@ pub fn group(notifications: &[StoredNotification]) -> Vec<Group<'_>> {
     groups
 }
 
+/// The stored arrivals an action on `id` completes: `id` itself, and every
+/// other arrival of the same notification carrying exactly the same actions
+/// (same labels, URLs, methods, headers and bodies). Arrivals whose actions
+/// differ, or whose response window closed, stay.
+pub fn completed_with(notifications: &[StoredNotification], id: i64) -> Vec<i64> {
+    let Some(done) = notifications.iter().find(|n| n.id == id) else {
+        return Vec::new();
+    };
+    let Some(key) = stored_key(done) else {
+        return vec![id];
+    };
+    notifications
+        .iter()
+        .filter(|n| {
+            n.id == id
+                || (!n.timed_out
+                    && n.payload.actions == done.payload.actions
+                    && stored_key(n).as_ref() == Some(&key))
+        })
+        .map(|n| n.id)
+        .collect()
+}
+
 /// Local wall-clock time of an arrival: "14:03" today, "Dec 9 14:03" before.
 pub fn clock(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let at = at.with_timezone(&Local);
@@ -137,6 +160,43 @@ mod tests {
         payload.title = title.to_string();
         payload.message = message.to_string();
         payload
+    }
+
+    fn action(url: &str) -> crate::notification::Action {
+        crate::notification::Action {
+            label: "Renew".into(),
+            url: url.into(),
+            method: "POST".into(),
+            headers: Default::default(),
+            body: String::new(),
+            open: false,
+        }
+    }
+
+    #[test]
+    fn an_action_completes_every_arrival_with_the_same_actions() {
+        let at = Utc::now();
+        let with = |url: &str| {
+            let mut p = payload("aws", "Renewed", "");
+            p.actions = vec![action(url)];
+            p
+        };
+        let mut timed_out = stored(5, "s", with("https://a"), at);
+        timed_out.timed_out = true;
+        let notifications = [
+            stored(1, "s", with("https://a"), at),
+            stored(2, "s", with("https://b"), at),
+            stored(3, "s", with("https://a"), at),
+            stored(4, "other", with("https://a"), at),
+            timed_out,
+        ];
+        assert_eq!(completed_with(&notifications, 3), [1, 3]);
+        assert_eq!(completed_with(&notifications, 2), [2]);
+        assert_eq!(completed_with(&notifications, 9), Vec::<i64>::new());
+
+        let mut with_id = stored(6, "s", with("https://a"), at);
+        with_id.payload.id = "x".into();
+        assert_eq!(completed_with(&[with_id], 6), [6]);
     }
 
     fn stored(

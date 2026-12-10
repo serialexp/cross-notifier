@@ -522,6 +522,27 @@ impl App {
         }
     }
 
+    /// Keep in the center the earlier arrivals of toast `queue_id` that its
+    /// just-completed action leaves undone (their actions differ), when the
+    /// toast would have stored them on expiry.
+    fn store_undone_arrivals(&self, queue_id: i64) {
+        let Some(toast) = self.queue.get(queue_id) else {
+            return;
+        };
+        if !toast.payload.store_on_expire || toast.payload.lifecycle.is_some() {
+            return;
+        }
+        let mut store = self.store.write().unwrap();
+        for arrival in toast.undone_by_action() {
+            store.add_from_origin(
+                arrival.payload.clone(),
+                toast.server_key.clone(),
+                toast.server_label.clone(),
+                arrival.created_at,
+            );
+        }
+    }
+
     /// Clear every notification in the center.
     fn clear_all(&mut self) {
         self.store.write().unwrap().clear();
@@ -1193,7 +1214,7 @@ impl App {
     /// server's long-poll completes and every client clears); everything else
     /// runs locally. Mirrors the popup path in `handle_popup_action`.
     fn execute_action(&mut self, store_id: i64, action_idx: usize) {
-        let (action, exclusive, server_id, server_key) = {
+        let (action, exclusive, server_id, server_key, done) = {
             let store = self.store.read().unwrap();
             let notif = match store.get(store_id) {
                 Some(n) => n,
@@ -1212,6 +1233,8 @@ impl App {
                 notif.payload.exclusive,
                 notif.payload.id.clone(),
                 notif.server_key.clone(),
+                // Repeats carrying the same actions are done along with it.
+                repeats::completed_with(store.list(), store_id),
             )
         };
 
@@ -1231,7 +1254,7 @@ impl App {
         if action.open {
             // Open URL in browser, then dismiss.
             let _ = open::that(&action.url);
-            self.store.write().unwrap().remove(store_id);
+            self.store.write().unwrap().remove_many(&done);
             self.tray_dirty = true;
             self.needs_redraw = true;
             return;
@@ -1262,7 +1285,7 @@ impl App {
         self._runtime.spawn(async move {
             match send_http_action(url, method, headers, body).await {
                 Ok(()) => {
-                    store.write().unwrap().remove(store_id);
+                    store.write().unwrap().remove_many(&done);
                     let _ = proxy.send_event(AppEvent::CenterDirty);
                 }
                 Err(e) => {
@@ -1997,6 +2020,7 @@ impl ApplicationHandler<AppEvent> for App {
                 success,
             } => {
                 if success {
+                    self.store_undone_arrivals(queue_id);
                     self.dismiss_notification(queue_id);
                 } else if let Some(n) = self.queue.get_mut(queue_id) {
                     if let Some(s) = n.action_states.get_mut(action_idx) {

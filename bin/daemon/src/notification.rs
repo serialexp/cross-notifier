@@ -8,7 +8,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Action {
     pub label: String,
@@ -170,6 +170,14 @@ impl Notification {
     /// How many times this notification arrived while its toast showed.
     pub fn repeat_count(&self) -> usize {
         self.earlier.len() + 1
+    }
+
+    /// The earlier arrivals an action on this toast leaves undone: those
+    /// whose actions differ from the newest arrival's.
+    pub fn undone_by_action(&self) -> impl Iterator<Item = &Arrival> {
+        self.earlier
+            .iter()
+            .filter(|a| a.payload.actions != self.payload.actions)
     }
 
     /// Every arrival folded into this toast, oldest first, this one last.
@@ -355,6 +363,10 @@ impl NotificationQueue {
         &mut self.notifications
     }
 
+    pub fn get(&self, id: i64) -> Option<&Notification> {
+        self.notifications.iter().find(|n| n.id == id)
+    }
+
     pub fn get_mut(&mut self, id: i64) -> Option<&mut Notification> {
         self.notifications.iter_mut().find(|n| n.id == id)
     }
@@ -462,6 +474,29 @@ mod tests {
             assert_eq!(queue.find_repeat(server, &payload), None);
         }
         assert_eq!(queue.visible()[0].repeat_count(), 1);
+    }
+
+    #[test]
+    fn an_action_leaves_undone_only_arrivals_with_other_actions() {
+        let mut queue = NotificationQueue::new();
+        let id = queue.add("s".into(), "S".into(), repeat("aws", "Renewed", "first"));
+        let mut other = repeat("aws", "Renewed", "second");
+        other.actions = vec![Action {
+            label: "Renew".into(),
+            url: "https://example.test/renew?profile=dev".into(),
+            method: String::new(),
+            headers: Default::default(),
+            body: String::new(),
+            open: false,
+        }];
+        queue.bump_repeat(id, "S".into(), other.clone());
+        queue.bump_repeat(id, "S".into(), other);
+        let toast = &queue.visible()[0];
+        let undone: Vec<_> = toast
+            .undone_by_action()
+            .map(|a| a.payload.message.as_str())
+            .collect();
+        assert_eq!(undone, ["first"]);
     }
 
     #[test]
