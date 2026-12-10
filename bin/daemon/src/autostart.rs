@@ -123,6 +123,10 @@ mod macos {
     }
 }
 
+/// Whether this platform can start the daemon at login. Only macOS (a
+/// LaunchAgent) is implemented; elsewhere the functions below do nothing.
+pub const SUPPORTED: bool = cfg!(target_os = "macos");
+
 #[cfg(target_os = "macos")]
 pub use macos::*;
 

@@ -254,6 +254,11 @@ impl NotificationQueue {
         expired
     }
 
+    /// Remove and return every notification, oldest first.
+    pub fn drain(&mut self) -> Vec<Notification> {
+        std::mem::take(&mut self.notifications)
+    }
+
     pub fn visible(&self) -> &[Notification] {
         &self.notifications
     }

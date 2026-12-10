@@ -13,8 +13,8 @@ use wgpu_gameui::color::{hex, rgba8};
 use wgpu_gameui::layout::{CrossAlign, HStack, LayoutNode, Rect as GRect};
 use wgpu_gameui::{
     Background, BoxShadow, Button, CornerRadii, DrawContext, DrawList, EdgeWidths, FocusState,
-    GradientAxis, IconKey, Ink, InputState, PhosphorIcon, QuadStyle, StyleResolver, SurfacePainter,
-    TextAlign, TextSize, Theme, Tone, Weight, WrapMode,
+    GradientAxis, IconKey, Ink, InputState, PhosphorIcon, QuadStyle, StyleKey, StyleResolver,
+    SurfacePainter, TextAlign, TextSize, Theme, Toggle, Tone, Weight, WrapMode,
 };
 
 use crate::card::{self, CardAction, CardKind, CardPaint, CardView};
@@ -67,6 +67,19 @@ const EMPTY_HINT_W: f32 = 210.0;
 const EMPTY_HINT_LEADING: f32 = 1.5;
 const EMPTY_TITLE: &str = "No notifications";
 const EMPTY_HINT: &str = "Notifications that expire land here until you clear them.";
+const EMPTY_DND_HINT: &str =
+    "Popups are held while do not disturb is on. Anything new still lands here.";
+
+/// The do-not-disturb footer: 36 px, its 1 px top border included, with
+/// 12 px / 10 px side padding and 8 px between the label, note and switch.
+const FOOTER_H: f32 = 36.0;
+const FOOTER_PAD_L: f32 = 12.0;
+const FOOTER_PAD_R: f32 = 10.0;
+const FOOTER_GAP: f32 = 8.0;
+/// The footer's mono note while do not disturb is on.
+const FOOTER_NOTE_SIZE: f32 = 9.5;
+const FOOTER_LABEL: &str = "Do not disturb";
+const FOOTER_DND_NOTE: &str = "popups held · still stored";
 
 /// The panel's drop shadow, cast to the left. The design's `-12px 0 30px`
 /// needs ~57 px of empty window; this keeps its colour but tightens it to fit
@@ -146,6 +159,28 @@ fn header_button_rects(list: &mut DrawList, theme: &Theme, x_offset: f32) -> (GR
     (layout.get(2), layout.get(3))
 }
 
+/// Top of the footer (its top border), in panel space.
+fn footer_y(panel_h: f32) -> f32 {
+    panel_h - BORDER - FOOTER_H
+}
+
+/// Rect of the footer's do-not-disturb switch, right-aligned and centred
+/// below the footer's top border.
+fn dnd_switch_rect(theme: &Theme, x_offset: f32, panel_h: f32) -> GRect {
+    let s = StyleResolver::new(theme);
+    let (w, h) = (
+        s.scalar(StyleKey::SwitchWidth),
+        s.scalar(StyleKey::SwitchHeight),
+    );
+    let content_y = footer_y(panel_h) + 1.0;
+    GRect::new(
+        x_offset + CENTER_W - BORDER - FOOTER_PAD_R - w,
+        content_y + (FOOTER_H - 1.0 - h) * 0.5,
+        w,
+        h,
+    )
+}
+
 /// Stable atlas key for a stored notification's icon.
 fn icon_key(id: i64) -> String {
     format!("center-{id}")
@@ -219,6 +254,8 @@ struct CenterFrameState {
     hovered_card_id: Option<i64>,
     hovered_clear_all: bool,
     hovered_close: bool,
+    /// The pointer is over the footer's do-not-disturb switch.
+    hovered_dnd: bool,
     hovered_action: Option<(i64, usize)>,
     /// The pointer is over the hovered card's × key.
     hovered_dismiss: bool,
@@ -237,6 +274,7 @@ impl CenterFrameState {
             hovered_card_id: None,
             hovered_clear_all: false,
             hovered_close: false,
+            hovered_dnd: false,
             hovered_action: None,
             hovered_dismiss: false,
             expand_states: std::collections::HashMap::new(),
@@ -250,9 +288,9 @@ impl CenterFrameState {
         (1.0 - self.slide_t) * CENTER_WINDOW_W
     }
 
-    /// Height of the scrolling body.
+    /// Height of the scrolling body, between the header and the footer.
     fn body_h(&self) -> f32 {
-        (self.panel_h - BODY_Y - BORDER).max(0.0)
+        (footer_y(self.panel_h) - BODY_Y).max(0.0)
     }
 
     /// Build the exact frame consumed by the live renderer without requiring a
@@ -265,6 +303,7 @@ impl CenterFrameState {
         list: &mut DrawList,
         theme: &Theme,
         notifications: &[StoredNotification],
+        dnd_on: bool,
     ) {
         let s = StyleResolver::new(theme);
         let x = self.slide_offset();
@@ -319,6 +358,7 @@ impl CenterFrameState {
             },
         );
         self.draw_header(list, theme, x, notifications.len());
+        self.draw_footer(list, theme, x, dnd_on);
 
         if notifications.is_empty() {
             draw_empty_state(
@@ -330,9 +370,13 @@ impl CenterFrameState {
                     inner_w - EMPTY_PAD_X * 2.0,
                     body_h,
                 ),
-                PhosphorIcon::Tray,
+                if dnd_on {
+                    PhosphorIcon::BellSlash
+                } else {
+                    PhosphorIcon::Tray
+                },
                 EMPTY_TITLE,
-                EMPTY_HINT,
+                if dnd_on { EMPTY_DND_HINT } else { EMPTY_HINT },
             );
         } else {
             self.content_height = self.calculate_content_height(notifications, list, theme);
@@ -511,6 +555,10 @@ impl CenterState {
         let (cx, cy) = self.frame.cursor_pos;
         let cx = cx as f32 - self.frame.slide_offset();
 
+        if self.frame.hovered_dnd {
+            return Some(CenterClick::ToggleDnd);
+        }
+
         // Close button (top-right)
         if self.frame.hovered_close {
             return Some(CenterClick::Close);
@@ -533,7 +581,10 @@ impl CenterState {
 
         // A click on the card body dismisses only cards with nothing left to
         // act on; the rest go through their × key, as on the popup.
-        if (0.0..=CENTER_W).contains(&cx) && cy as f32 > BODY_Y {
+        if (0.0..=CENTER_W).contains(&cx)
+            && cy as f32 > BODY_Y
+            && (cy as f32) < footer_y(self.frame.panel_h)
+        {
             let store = store.read().unwrap();
             let notif = store.list().iter().find(|n| n.id == id)?;
             if self.frame.view(notif).body_click_dismisses() {
@@ -581,7 +632,14 @@ impl CenterState {
 
     /// Advance animations and build this frame's draw list. The caller presents
     /// `self.surface` via `ui::render_surface` afterwards.
-    pub fn build(&mut self, list: &mut DrawList, theme: &Theme, store: &SharedStore, dt: f32) {
+    pub fn build(
+        &mut self,
+        list: &mut DrawList,
+        theme: &Theme,
+        store: &SharedStore,
+        dnd_on: bool,
+        dt: f32,
+    ) {
         // Update slide animation
         if let Some(start) = self.slide_start {
             let elapsed = start.elapsed().as_secs_f32() * 1000.0;
@@ -617,7 +675,7 @@ impl CenterState {
             cy as f32,
         );
         self.frame.update_expand(notifications, list, theme, dt);
-        self.frame.build_frame(list, theme, notifications);
+        self.frame.build_frame(list, theme, notifications, dnd_on);
     }
 }
 
@@ -664,6 +722,50 @@ impl CenterFrameState {
         close_key().draw(close_rect, &mut ctx);
     }
 
+    /// The footer: a top border over the panel's own gradient, the
+    /// "Do not disturb" label, the held-popups note while it is on, and the
+    /// switch at the right.
+    fn draw_footer(&self, list: &mut DrawList, theme: &Theme, x_offset: f32, dnd_on: bool) {
+        let s = StyleResolver::new(theme);
+        let top = footer_y(self.panel_h);
+        let inner_w = CENTER_W - BORDER * 2.0;
+        let footer = GRect::new(x_offset + BORDER, top, inner_w, FOOTER_H);
+        list.push_debug_scope_rect("center.footer", footer);
+        list.quad(footer.x, top, inner_w, 1.0, hex(0x0a0c0d));
+        list.quad(footer.x, top + 1.0, inner_w, 1.0, hex(0x262b2f));
+
+        let content_y = top + 1.0;
+        let content_h = FOOTER_H - 1.0;
+        let mut label = s.sans_block(FOOTER_LABEL, 0.0, 0.0, TextSize::Row, Ink::Row);
+        let (label_w, label_h) = list.measure_block(&label);
+        label.x = footer.x + FOOTER_PAD_L;
+        label.y = content_y + (content_h - label_h) * 0.5;
+        list.text(label);
+
+        let switch = dnd_switch_rect(theme, x_offset, self.panel_h);
+        if dnd_on {
+            let note_x = footer.x + FOOTER_PAD_L + label_w + FOOTER_GAP;
+            let mut note = s
+                .mono_block(FOOTER_DND_NOTE, 0.0, 0.0, TextSize::Meta, Ink::Muted)
+                .with_size(FOOTER_NOTE_SIZE)
+                .with_max_width((switch.x - FOOTER_GAP - note_x).max(1.0));
+            let note_h = list.measure_block(&note).1;
+            note.x = note_x;
+            note.y = content_y + (content_h - note_h) * 0.5;
+            list.text(note);
+        }
+
+        let input = InputState {
+            mouse_x: self.cursor_pos.0 as f32,
+            mouse_y: self.cursor_pos.1 as f32,
+            ..Default::default()
+        };
+        let mut focus = FocusState::new();
+        let mut ctx = DrawContext::new(list, &mut focus, theme, &input, CENTER_W, self.panel_h);
+        Toggle::new().draw(dnd_on, switch, &mut ctx);
+        list.pop_debug_scope();
+    }
+
     fn update_hover(
         &mut self,
         notifications: &[StoredNotification],
@@ -675,8 +777,14 @@ impl CenterFrameState {
         self.hovered_card_id = None;
         self.hovered_clear_all = false;
         self.hovered_close = false;
+        self.hovered_dnd = false;
         self.hovered_action = None;
         self.hovered_dismiss = false;
+
+        if dnd_switch_rect(theme, 0.0, self.panel_h).contains(cx, cy) {
+            self.hovered_dnd = true;
+            return;
+        }
 
         let (clear_rect, close_rect) = header_button_rects(list, theme, 0.0);
         if close_rect.contains(cx, cy) {
@@ -689,8 +797,8 @@ impl CenterFrameState {
             return;
         }
 
-        // Cards
-        if cy < BODY_Y {
+        // Cards, which the header and footer cover at either end.
+        if cy < BODY_Y || cy >= footer_y(self.panel_h) {
             return;
         }
 
@@ -815,7 +923,7 @@ impl CenterFrameState {
 /// Logical height of the panel in a window whose surface is `surface_h`
 /// physical pixels tall: the window minus the top and bottom margins.
 fn panel_height(surface_h: u32, scale: f64) -> f32 {
-    (surface_h as f32 / scale as f32 - CENTER_MARGIN * 2.0).max(BODY_Y + BORDER)
+    (surface_h as f32 / scale as f32 - CENTER_MARGIN * 2.0).max(BODY_Y + FOOTER_H + BORDER)
 }
 
 #[derive(Debug)]
@@ -825,6 +933,8 @@ pub enum CenterClick {
     Action(i64, usize),
     /// Remove a card: its × key, or a body click on a card with no actions.
     Dismiss(i64),
+    /// The footer's do-not-disturb switch.
+    ToggleDnd,
 }
 
 pub fn format_time_ago(created_at: DateTime<Utc>) -> String {
@@ -960,7 +1070,7 @@ mod tests {
         let mut state = CenterFrameState::new(TEST_HEIGHT);
         state.slide_t = 1.0;
         state.scroll_offset = scroll;
-        state.build_frame(&mut list, &crate::ui::theme(), notifications);
+        state.build_frame(&mut list, &crate::ui::theme(), notifications, false);
         // Scroll content intentionally has world-space bounds outside the screen;
         // viewport clipping remains validated separately.
         let lints = LintConfig {
@@ -985,6 +1095,58 @@ mod tests {
             report.to_text()
         );
         assert!(report.node("Button \"Clear All\"").is_none());
+    }
+
+    #[test]
+    fn footer_shows_the_dnd_switch_and_its_note_only_while_on() {
+        let (mut list, _) = validate(&[], 0.0);
+        let report = DebugReport::measured(&mut list, window_rect());
+        assert!(
+            report.node("center.footer").is_some(),
+            "{}",
+            report.to_text()
+        );
+        assert!(report.node("\"Do not disturb\"").is_some());
+        let text = report.to_text();
+        assert!(!text.contains(FOOTER_DND_NOTE), "{text}");
+        assert!(text.contains("Notifications that expire"), "{text}");
+
+        let mut list = DrawList::with_font_system(shared_font_system());
+        let mut state = CenterFrameState::new(TEST_HEIGHT);
+        state.slide_t = 1.0;
+        state.build_frame(&mut list, &crate::ui::theme(), &[], true);
+        let report = DebugReport::measured(&mut list, window_rect());
+        report.assert_clean();
+        let text = report.to_text();
+        assert!(text.contains(FOOTER_DND_NOTE), "{text}");
+        assert!(text.contains("Popups are held"), "{text}");
+    }
+
+    #[test]
+    fn hovering_the_dnd_switch_marks_it_and_nothing_else() {
+        let notifications = [stored(1, "Message", &[])];
+        let (mut list, mut state) = validate(&notifications, 0.0);
+        let theme = crate::ui::theme();
+        let switch = dnd_switch_rect(&theme, 0.0, TEST_HEIGHT);
+        assert_eq!(
+            switch.bottom() + (FOOTER_H - 1.0 - switch.height) * 0.5,
+            TEST_HEIGHT - BORDER
+        );
+        state.update_hover(
+            &notifications,
+            &mut list,
+            &theme,
+            switch.x + 2.0,
+            switch.y + 2.0,
+        );
+        assert!(state.hovered_dnd);
+        assert_eq!(state.hovered_card_id, None);
+    }
+
+    #[test]
+    fn body_stops_at_the_footer() {
+        let state = CenterFrameState::new(TEST_HEIGHT);
+        assert_eq!(BODY_Y + state.body_h() + FOOTER_H + BORDER, TEST_HEIGHT);
     }
 
     #[test]
@@ -1101,7 +1263,7 @@ mod tests {
         let mut list = gpu.draw_list();
         let mut state = CenterFrameState::new(TEST_HEIGHT);
         state.slide_t = 1.0;
-        state.build_frame(&mut list, &crate::ui::theme(), &notifications);
+        state.build_frame(&mut list, &crate::ui::theme(), &notifications, false);
         let report = DebugReport::measured(&mut list, window_rect());
         report.assert_clean();
         let output = std::path::Path::new("target/ui-screenshots/center");
@@ -1116,11 +1278,21 @@ mod tests {
         let mut list = gpu.draw_list();
         let mut state = CenterFrameState::new(TEST_HEIGHT);
         state.slide_t = 1.0;
-        state.build_frame(&mut list, &crate::ui::theme(), &[]);
+        state.build_frame(&mut list, &crate::ui::theme(), &[], false);
         DebugReport::measured(&mut list, window).assert_clean();
         let pixels = gpu.capture_on(&list, size, wgpu_gameui::Srgb::TRANSPARENT);
         write_png(output.join("empty.png"), &pixels, size).expect("write empty screenshot");
         println!("wrote {}", output.join("empty.png").display());
+
+        // The empty state with do not disturb on.
+        let mut list = gpu.draw_list();
+        let mut state = CenterFrameState::new(TEST_HEIGHT);
+        state.slide_t = 1.0;
+        state.build_frame(&mut list, &crate::ui::theme(), &[], true);
+        DebugReport::measured(&mut list, window).assert_clean();
+        let pixels = gpu.capture_on(&list, size, wgpu_gameui::Srgb::TRANSPARENT);
+        write_png(output.join("empty-dnd.png"), &pixels, size).expect("write dnd screenshot");
+        println!("wrote {}", output.join("empty-dnd.png").display());
     }
 
     #[test]

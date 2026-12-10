@@ -1,6 +1,9 @@
 // Application state and event types.
 // Bridges the async tokio world (WebSocket, HTTP) with the synchronous winit event loop.
 
+use chrono::{DateTime, Utc};
+
+use crate::dnd::DndChoice;
 use crate::notification::NotificationPayload;
 use crate::protocol::{ExpiredMessage, ResolvedMessage, ServerInfoMessage};
 
@@ -86,8 +89,33 @@ pub enum AppEvent {
         outcome: Result<(), String>,
     },
 
+    /// Tray: Do Not Disturb submenu, or the center footer's switch.
+    SetDnd(DndChoice),
+
+    /// Tray: Clear All Notifications.
+    ClearAll,
+
+    /// Tray: reconnect the server with this URL now.
+    ReconnectServer(String),
+
+    /// Tray: reconnect every server now.
+    ReconnectAll,
+
+    /// Tray: flip Start at Login.
+    ToggleAutostart,
+
+    /// The calendar's next upcoming event changed (`None`: nothing ahead).
+    NextEvent(Option<UpcomingEvent>),
+
     /// Request to quit the application.
     Quit,
+}
+
+/// The next event the calendar will remind about, for the tray's "Next:" line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpcomingEvent {
+    pub summary: String,
+    pub start: DateTime<Utc>,
 }
 
 impl std::fmt::Debug for AppEvent {
@@ -167,6 +195,12 @@ impl std::fmt::Debug for AppEvent {
             Self::ServerTestResult { url, outcome, .. } => {
                 write!(f, "ServerTestResult({url}, {outcome:?})")
             }
+            Self::SetDnd(choice) => write!(f, "SetDnd({choice:?})"),
+            Self::ClearAll => write!(f, "ClearAll"),
+            Self::ReconnectServer(url) => write!(f, "ReconnectServer({url})"),
+            Self::ReconnectAll => write!(f, "ReconnectAll"),
+            Self::ToggleAutostart => write!(f, "ToggleAutostart"),
+            Self::NextEvent(event) => write!(f, "NextEvent({:?})", event.as_ref().map(|e| e.start)),
             Self::Quit => write!(f, "Quit"),
         }
     }

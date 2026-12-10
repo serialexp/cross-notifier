@@ -14,6 +14,13 @@ Touches:
 - Action button rendering (search for where `payload.actions` are drawn) — branch on `timed_out`.
 - `daemon/src/main.rs::AppEvent::NotificationExpired` — set the flag instead of dismissing (the center already renders the pill via `StoredNotification::timed_out`).
 
+## Start at Login on Linux and Windows
+
+`autostart.rs` only implements macOS (a LaunchAgent), so the tray hides its
+"Start at Login" item elsewhere (`autostart::SUPPORTED`). The redesign's
+tray page says Linux should use a systemd user service; Windows would use
+the Run registry key or a Startup-folder shortcut.
+
 ## wgpu-gameui: SurfacePainter draws zero-thickness structural lines
 
 Forge's `FloatingSurfaceChrome` (toast, curve key, ...) pads `lines` with

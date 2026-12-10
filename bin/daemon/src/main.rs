@@ -8,6 +8,7 @@ mod card;
 mod center;
 mod client;
 mod config;
+mod dnd;
 mod gpu;
 mod icon;
 mod notification;
@@ -22,10 +23,11 @@ mod tray;
 mod ui;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use chrono::Utc;
+use chrono::{Local, Utc};
 use notify::{RecommendedWatcher, Watcher};
 use tracing::info;
 use winit::application::ApplicationHandler;
@@ -34,10 +36,11 @@ use winit::event::{ElementState, MouseButton, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 
-use app::AppEvent;
+use app::{AppEvent, UpcomingEvent};
 use config::Config;
 use cross_notifier_calendar::{CalendarHandleSlot, CalendarService};
 use cross_notifier_core::{ActionMessage as CoreActionMessage, CoreState};
+use dnd::{Dnd, DndChoice};
 use gpu::{GpuContext, WindowSurface};
 use notification::{NotificationPayload, NotificationQueue};
 use server::{ConnectionMap, ConnectionState};
@@ -173,6 +176,18 @@ struct App {
 
     // Track whether we need to redraw
     needs_redraw: bool,
+
+    // Do Not Disturb: the setting, where it's saved, and whether it was on
+    // the last time we looked (to notice a timed choice running out).
+    dnd: Dnd,
+    dnd_path: PathBuf,
+    dnd_active: bool,
+
+    // The calendar's next upcoming event, polled for the tray's "Next:" line.
+    next_event: Option<UpcomingEvent>,
+
+    // Something the tray shows changed; pushed once per event-loop turn.
+    tray_dirty: bool,
 }
 
 /// Outcome of routing an action click. `Coordinated` means a resolver
@@ -261,6 +276,12 @@ impl App {
         // Watch config file for external changes
         let config_watcher = Self::start_config_watcher(&event_proxy);
 
+        runtime.spawn(poll_next_event(calendar_slot.clone(), event_proxy.clone()));
+
+        let dnd_path = Dnd::default_path();
+        let dnd = Dnd::load(&dnd_path);
+        let dnd_active = dnd.is_on(Utc::now());
+
         Self {
             event_proxy,
             config,
@@ -290,6 +311,11 @@ impl App {
             expand_t: 0.0,
             last_frame_time: Instant::now(),
             needs_redraw: false,
+            dnd,
+            dnd_path,
+            dnd_active,
+            next_event: None,
+            tray_dirty: false,
         }
     }
 
@@ -361,7 +387,12 @@ impl App {
         )
     }
 
+    /// Show the popup window (toasts, or the ongoing indicator), unless Do Not
+    /// Disturb is holding popups.
     fn show_popup_surface(&self) {
+        if self.dnd_active {
+            return;
+        }
         if let Some(window) = &self.window {
             place_popup(window);
             window.set_visible(true);
@@ -369,30 +400,161 @@ impl App {
         }
     }
 
-    fn update_tray_icon(&self) {
-        if let Some(tray) = &self.tray {
-            // The dot signals "there's something in the center worth
-            // opening." Live popups are their own on-screen indicator —
-            // they don't need to also light the dot, because once a
-            // popup expires/dismisses without store_on_expire there
-            // would be nothing in the center for the user to find.
-            let store_count = self.store.read().unwrap().count();
-            tray.set_has_notifications(store_count > 0);
-            tray.set_notification_count(store_count);
+    /// What the tray should show right now.
+    ///
+    /// The notification count (and the icon's dot) covers the center only:
+    /// live popups are their own on-screen indicator, and once one expires
+    /// without store_on_expire there is nothing in the center to find.
+    fn tray_model(&self) -> tray::TrayModel {
+        let connections = self.connections.clone();
+        let servers = self._runtime.block_on(async {
+            let map = connections.read().await;
+            tray_servers(&self.config.servers, &map)
+        });
+        let now = Local::now();
+        let horizon = self
+            .config
+            .calendar
+            .as_ref()
+            .map(|c| chrono::Duration::hours(i64::from(c.horizon_hours)));
+        let next_reminder = self
+            .next_event
+            .as_ref()
+            .zip(horizon)
+            .filter(|(event, horizon)| {
+                let now = now.with_timezone(&Utc);
+                event.start > now && event.start <= now + *horizon
+            })
+            .map(|(event, _)| tray::next_reminder_label(&event.summary, event.start, now));
+        tray::TrayModel {
+            servers,
+            notification_count: self.store.read().unwrap().count(),
+            dnd: self.dnd.choice(now.with_timezone(&Utc)),
+            dnd_label: self.dnd.tray_label(now),
+            next_reminder,
+            autostart: autostart::SUPPORTED.then(autostart::is_autostart_installed),
         }
     }
 
-    /// Refresh the tray's "Connected to N of M servers" line. Counts only
-    /// configured servers, so map entries left behind by servers removed in
-    /// Settings don't inflate it.
-    fn update_tray_connections(&self) {
-        let Some(tray) = &self.tray else { return };
+    /// Bring the tray up to date, if anything it shows changed.
+    fn refresh_tray(&mut self) {
+        if !std::mem::take(&mut self.tray_dirty) {
+            return;
+        }
+        if let Some(tray) = &self.tray {
+            tray.update(&self.tray_model());
+        }
+    }
+
+    /// Whether Do Not Disturb is holding popups.
+    fn dnd_on(&self) -> bool {
+        self.dnd.is_on(Utc::now())
+    }
+
+    /// Set Do Not Disturb from the tray or the center's switch.
+    fn set_dnd(&mut self, choice: DndChoice) {
+        self.dnd = Dnd::new(choice, Local::now());
+        self.dnd.save(&self.dnd_path);
+        info!("Do not disturb: {:?}", choice);
+        self.sync_dnd();
+        // Even an unchanged choice: the tray's check marks need resetting.
+        self.tray_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    /// React to Do Not Disturb turning on or off, by a choice or by a timed
+    /// choice running out. Turning on moves the toasts on screen into the
+    /// center; turning off brings back only the ongoing indicator, not the
+    /// notifications that arrived meanwhile.
+    fn sync_dnd(&mut self) {
+        let on = self.dnd_on();
+        if on == self.dnd_active {
+            return;
+        }
+        self.dnd_active = on;
+        self.tray_dirty = true;
+        self.needs_redraw = true;
+        if on {
+            self.hold_popups();
+        } else if self.store.read().unwrap().ongoing_count() > 0 {
+            self.show_popup_surface();
+        }
+    }
+
+    /// Move every toast on screen into the center and hide the popup window.
+    fn hold_popups(&mut self) {
+        for notification in self.queue.drain() {
+            if let Some(ui) = self.ui.as_mut() {
+                ui.unregister_image(&format!("popup-{}", notification.id));
+            }
+            // Ongoing notifications are already in the store.
+            let ongoing = notification.payload.lifecycle
+                == Some(cross_notifier_core::NotificationLifecycle::Ongoing)
+                && !notification.payload.id.is_empty();
+            if !ongoing {
+                self.store.write().unwrap().add_from_origin(
+                    notification.payload,
+                    notification.server_key,
+                    notification.server_label,
+                );
+            }
+        }
+        self.expand_t = 0.0;
+        self.hovered_action = None;
+        self.dismiss_hovered = false;
+        self.dismiss_anim_start = None;
+        if let Some(window) = &self.window {
+            window.set_visible(false);
+        }
+        if let Some(center) = &self.center {
+            center.window.request_redraw();
+        }
+    }
+
+    /// Clear every notification in the center.
+    fn clear_all(&mut self) {
+        self.store.write().unwrap().clear();
+        self.tray_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    /// Replace the client for each configured server whose URL `matches`
+    /// with a fresh one, so it connects now instead of after its backoff.
+    fn reconnect_servers(&mut self, matches: impl Fn(&str) -> bool) {
+        let servers: Vec<config::Server> = self
+            .config
+            .servers
+            .iter()
+            .filter(|s| matches(&s.url))
+            .cloned()
+            .collect();
+        if servers.is_empty() {
+            return;
+        }
         let connections = self.connections.clone();
-        let connected = self._runtime.block_on(async {
-            let map = connections.read().await;
-            connected_server_count(&self.config.servers, &map)
-        });
-        tray.set_connection_count(connected, self.config.servers.len());
+        for srv in servers {
+            // Dropping the old handle aborts its task.
+            self.client_handles.retain(|h| !h.matches_server(&srv.url));
+            self._runtime.block_on(async {
+                let mut map = connections.write().await;
+                let entry = map.entry(srv.url.clone()).or_default();
+                entry.connected = false;
+                entry.last_error = None;
+                entry.server_calendars.clear();
+            });
+            let handle = self._runtime.block_on(async {
+                client::spawn_client(
+                    srv.url.clone(),
+                    srv.secret.clone(),
+                    self.config.name.clone(),
+                    srv.label.clone(),
+                    self.event_proxy.clone(),
+                )
+            });
+            self.client_handles.push(handle);
+            info!("Reconnecting {}", srv.url);
+        }
+        self.tray_dirty = true;
     }
 
     fn handle_notification(
@@ -441,7 +603,7 @@ impl App {
                 renotify_after,
                 false,
             );
-            self.update_tray_icon();
+            self.tray_dirty = true;
             self.show_popup_surface();
             self.needs_redraw = true;
             if !upsert.should_notify || queue_updated {
@@ -476,12 +638,20 @@ impl App {
             return;
         }
 
-        // Silent: store to center only, no popup or sound
-        if action == config::RuleAction::Silent {
-            info!(
-                "Rule silenced notification: {} - {}",
-                payload.title, payload.message
-            );
+        // Silent, or held by Do Not Disturb: store to center only, no popup
+        // or sound.
+        if action == config::RuleAction::Silent || self.dnd_active {
+            if self.dnd_active {
+                info!(
+                    "Do not disturb held notification: {} - {}",
+                    payload.title, payload.message
+                );
+            } else {
+                info!(
+                    "Rule silenced notification: {} - {}",
+                    payload.title, payload.message
+                );
+            }
             if is_ongoing {
                 self.store.write().unwrap().upsert_ongoing(
                     payload,
@@ -497,7 +667,7 @@ impl App {
                     .unwrap()
                     .add_from_origin(payload, server_key, server_label);
             }
-            self.update_tray_icon();
+            self.tray_dirty = true;
             if is_ongoing {
                 self.show_popup_surface();
             }
@@ -527,7 +697,7 @@ impl App {
                     .unwrap()
                     .add_from_origin(payload, server_key, server_label);
             }
-            self.update_tray_icon();
+            self.tray_dirty = true;
             if is_ongoing {
                 self.show_popup_surface();
             }
@@ -582,7 +752,7 @@ impl App {
         }
 
         self.needs_redraw = true;
-        self.update_tray_icon();
+        self.tray_dirty = true;
 
         // Show for either popup cards or the ongoing-center indicator.
         if !self.queue.is_empty() || self.store.read().unwrap().ongoing_count() > 0 {
@@ -604,7 +774,7 @@ impl App {
             .write()
             .unwrap()
             .remove_by_key(server_key, server_id);
-        self.update_tray_icon();
+        self.tray_dirty = true;
         self.needs_redraw = true;
     }
 
@@ -679,7 +849,7 @@ impl App {
             self.dismiss_anim_start = Some(Instant::now());
         }
         self.needs_redraw = true;
-        self.update_tray_icon();
+        self.tray_dirty = true;
     }
 
     /// Handle a click on a popup action button. For exclusive notifications
@@ -948,7 +1118,7 @@ impl App {
 
         let theme = ui.theme.clone();
         list.clear();
-        center.build(list, &theme, &self.store, dt);
+        center.build(list, &theme, &self.store, self.dnd_active, dt);
 
         let scale = center.window.scale_factor() as f32;
         ui::render_surface(ui, gpu, &center.surface, scale, [0.0; 4], list);
@@ -976,17 +1146,18 @@ impl App {
                 center::CenterClick::Close => {
                     self.close_center();
                 }
-                center::CenterClick::ClearAll => {
-                    self.store.write().unwrap().clear();
-                    self.update_tray_icon();
-                    self.needs_redraw = true;
-                }
+                center::CenterClick::ClearAll => self.clear_all(),
+                center::CenterClick::ToggleDnd => self.set_dnd(if self.dnd_active {
+                    DndChoice::Off
+                } else {
+                    DndChoice::UntilTurnedOff
+                }),
                 center::CenterClick::Action(id, idx) => {
                     self.execute_action(id, idx);
                 }
                 center::CenterClick::Dismiss(id) => {
                     self.store.write().unwrap().remove(id);
-                    self.update_tray_icon();
+                    self.tray_dirty = true;
                     self.needs_redraw = true;
                 }
             }
@@ -1037,7 +1208,7 @@ impl App {
             // Open URL in browser, then dismiss.
             let _ = open::that(&action.url);
             self.store.write().unwrap().remove(store_id);
-            self.update_tray_icon();
+            self.tray_dirty = true;
             self.needs_redraw = true;
             return;
         }
@@ -1295,6 +1466,8 @@ impl App {
     }
 
     fn apply_config(&mut self, new_config: Config) {
+        // Labels, the calendar look-ahead and Start at Login may all change.
+        self.tray_dirty = true;
         // Check if servers changed
         let servers_changed =
             self.config.servers != new_config.servers || self.config.name != new_config.name;
@@ -1330,7 +1503,7 @@ impl App {
             }
 
             info!("Reconnected {} servers", self.config.servers.len());
-            self.update_tray_connections();
+            self.tray_dirty = true;
         }
     }
 
@@ -1479,17 +1652,12 @@ impl App {
             if had_notifications && !self.queue.is_empty() {
                 self.dismiss_anim_start = Some(Instant::now());
             }
-            // Inlined update_tray_icon — `self.update_tray_icon()` would
-            // conflict with the field borrows held by the render path.
-            if let Some(tray) = &self.tray {
-                let store_count = self.store.read().unwrap().count();
-                tray.set_has_notifications(store_count > 0);
-                tray.set_notification_count(store_count);
-            }
+            self.tray_dirty = true;
         }
 
-        // Keep the small ongoing-center indicator visible even between popups.
-        if self.queue.is_empty() && ongoing_count == 0 {
+        // Keep the small ongoing-center indicator visible even between popups,
+        // unless Do Not Disturb is holding popups.
+        if self.queue.is_empty() && (ongoing_count == 0 || self.dnd_active) {
             if let Some(window) = &self.window {
                 window.set_visible(false);
             }
@@ -1584,22 +1752,74 @@ async fn send_http_action(
     }
 }
 
-/// How many of `servers` currently have a live connection.
-fn connected_server_count(
+/// The configured servers with their connection state, for the tray. Map
+/// entries left behind by servers removed in Settings are ignored.
+fn tray_servers(
     servers: &[config::Server],
     connections: &HashMap<String, ConnectionState>,
-) -> usize {
+) -> Vec<tray::TrayServer> {
     servers
         .iter()
-        .filter(|s| connections.get(&s.url).is_some_and(|c| c.connected))
-        .count()
+        .map(|s| tray::TrayServer {
+            label: s.label.clone(),
+            url: s.url.clone(),
+            status: match connections.get(&s.url) {
+                Some(c) if c.connected => tray::ServerStatus::Connected,
+                Some(c) if c.last_error.is_some() => tray::ServerStatus::Down,
+                _ => tray::ServerStatus::Connecting,
+            },
+        })
+        .collect()
+}
+
+/// How often the calendar is checked for its next event.
+const NEXT_EVENT_POLL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Keep the app told about the calendar's next upcoming event: the earliest
+/// event start still ahead among the reminders it has scheduled. Sends only
+/// changes. Reads the slot each time, so it follows calendar reloads.
+async fn poll_next_event(slot: CalendarHandleSlot, proxy: EventLoopProxy<AppEvent>) {
+    let mut last: Option<UpcomingEvent> = None;
+    let mut interval = tokio::time::interval(NEXT_EVENT_POLL);
+    loop {
+        interval.tick().await;
+        let next = match slot.get() {
+            Some(handle) => match handle.list_pending().await {
+                Ok(pending) => {
+                    let now = Utc::now();
+                    pending
+                        .into_iter()
+                        .map(|p| p.occurrence)
+                        .filter(|o| o.event_start > now)
+                        .min_by_key(|o| o.event_start)
+                        .map(|o| UpcomingEvent {
+                            summary: o.summary,
+                            start: o.event_start,
+                        })
+                }
+                Err(e) => {
+                    tracing::debug!("Calendar not ready for the tray: {e}");
+                    None
+                }
+            },
+            None => None,
+        };
+        if next != last {
+            if proxy.send_event(AppEvent::NextEvent(next.clone())).is_err() {
+                return; // The event loop is gone.
+            }
+            last = next;
+        }
+    }
 }
 
 impl ApplicationHandler<AppEvent> for App {
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
         if cause == StartCause::Init && self.tray.is_none() {
-            self.tray = Some(TrayState::new(self.config.tray_icon_style));
-            self.update_tray_connections();
+            self.tray = Some(TrayState::new(
+                self.config.tray_icon_style,
+                &self.tray_model(),
+            ));
         }
     }
 
@@ -1692,7 +1912,7 @@ impl ApplicationHandler<AppEvent> for App {
                     "disconnected"
                 };
                 info!("{} {}", server_url, status);
-                self.update_tray_connections();
+                self.tray_dirty = true;
                 // Nudge the settings window to repaint so its indicator reflects the new status.
                 if let Some(settings) = &self.settings {
                     settings.window.request_redraw();
@@ -1805,7 +2025,7 @@ impl ApplicationHandler<AppEvent> for App {
                     self.needs_redraw = true;
                 }
                 if store_changed {
-                    self.update_tray_icon();
+                    self.tray_dirty = true;
                     if let Some(center) = &self.center {
                         center.window.request_redraw();
                     }
@@ -1823,7 +2043,7 @@ impl ApplicationHandler<AppEvent> for App {
             }
             AppEvent::CenterDirty => {
                 // Store changed via HTTP — center and popup indicator pick it up.
-                self.update_tray_icon();
+                self.tray_dirty = true;
                 if let Some(center) = &self.center {
                     center.window.request_redraw();
                 }
@@ -1872,6 +2092,33 @@ impl ApplicationHandler<AppEvent> for App {
                     settings.set_test_result(&url, &secret, outcome);
                 }
             }
+            AppEvent::SetDnd(choice) => {
+                self.set_dnd(choice);
+            }
+            AppEvent::ClearAll => {
+                self.clear_all();
+            }
+            AppEvent::ReconnectServer(url) => {
+                self.reconnect_servers(|u| u == url);
+            }
+            AppEvent::ReconnectAll => {
+                self.reconnect_servers(|_| true);
+            }
+            AppEvent::ToggleAutostart => {
+                let result = if autostart::is_autostart_installed() {
+                    autostart::uninstall_autostart()
+                } else {
+                    autostart::install_autostart()
+                };
+                if let Err(e) = result {
+                    tracing::error!("Failed to change autostart: {e}");
+                }
+                self.tray_dirty = true;
+            }
+            AppEvent::NextEvent(event) => {
+                self.next_event = event;
+                self.tray_dirty = true;
+            }
             AppEvent::Quit => {
                 event_loop.exit();
             }
@@ -1888,6 +2135,10 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // A timed Do Not Disturb may have run out since the last turn.
+        self.sync_dnd();
+        self.refresh_tray();
+
         // Center needs continuous redraw during its slide animation.
         // (Popup hover-expand and dismiss animations self-sustain: each
         // render_popup frame re-sets needs_redraw while a transition is in
@@ -1927,6 +2178,14 @@ impl ApplicationHandler<AppEvent> for App {
                 let at = now + remaining;
                 deadline = Some(deadline.map_or(at, |e| e.min(at)));
             }
+        }
+
+        // Do Not Disturb running out: wake to bring popups back and update
+        // the tray.
+        if let Some(ends) = self.dnd.ends_at(Utc::now()) {
+            let remaining = (ends - Utc::now()).to_std().unwrap_or_default();
+            let at = now + remaining;
+            deadline = Some(deadline.map_or(at, |e| e.min(at)));
         }
 
         event_loop.set_control_flow(match deadline {
@@ -2000,28 +2259,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn connected_count_only_counts_configured_servers_that_are_up() {
+    fn tray_servers_lists_configured_servers_with_their_state() {
+        use tray::ServerStatus::*;
         let server = |url: &str| config::Server {
             label: String::new(),
             url: url.to_string(),
             secret: String::new(),
         };
-        let state = |connected| ConnectionState {
+        let state = |connected, error: Option<&str>| ConnectionState {
             connected,
+            last_error: error.map(str::to_string),
             ..Default::default()
         };
         let servers = [
             server("ws://a/ws"),
             server("ws://b/ws"),
             server("ws://c/ws"),
+            server("ws://d/ws"),
         ];
         let mut map = HashMap::new();
-        map.insert("ws://a/ws".to_string(), state(true));
-        map.insert("ws://b/ws".to_string(), state(false));
-        // c has never reported; a removed server is still in the map.
-        map.insert("ws://removed/ws".to_string(), state(true));
-        assert_eq!(connected_server_count(&servers, &map), 1);
-        assert_eq!(connected_server_count(&[], &map), 0);
+        map.insert("ws://a/ws".to_string(), state(true, None));
+        map.insert("ws://b/ws".to_string(), state(false, Some("refused")));
+        // c disconnected cleanly and is retrying; d has never reported; a
+        // removed server is still in the map.
+        map.insert("ws://c/ws".to_string(), state(false, None));
+        map.insert("ws://removed/ws".to_string(), state(true, None));
+        let statuses: Vec<_> = tray_servers(&servers, &map)
+            .into_iter()
+            .map(|s| (s.url, s.status))
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                ("ws://a/ws".to_string(), Connected),
+                ("ws://b/ws".to_string(), Down),
+                ("ws://c/ws".to_string(), Connecting),
+                ("ws://d/ws".to_string(), Connecting),
+            ]
+        );
+        assert!(tray_servers(&[], &map).is_empty());
     }
 
     #[test]
