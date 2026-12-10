@@ -17,9 +17,10 @@ use wgpu_gameui::{
     SurfacePainter, TextAlign, TextSize, Theme, Toggle, Tone, Weight, WrapMode,
 };
 
-use crate::card::{self, CardAction, CardKind, CardPaint, CardView};
+use crate::card::{self, ArrivalList, ArrivalRow, CardAction, CardKind, CardPaint, CardView};
 use crate::gpu::WindowSurface;
 use crate::notification::ActionState;
+use crate::repeats::{self, Group, RepeatKey};
 use crate::store::{SharedStore, StoredNotification};
 use crate::ui::UiHost;
 
@@ -86,6 +87,14 @@ const FOOTER_DND_NOTE: &str = "popups held · still stored";
 /// inside [`CENTER_MARGIN`].
 const PANEL_SHADOW_X: f32 = -4.0;
 const PANEL_SHADOW_BLUR: f32 = 8.0;
+
+/// A collapsed group's edges peeking out below its card: two 10 px sheets,
+/// their bottoms 4 px and 8 px under the card, inset 5 px and 10 px. The
+/// group takes the extra 8 px.
+const GROUP_PEEK: f32 = 8.0;
+const PEEK_H: f32 = 10.0;
+/// Inset, drop below the card, and fill of each sheet, back one first.
+const PEEKS: [(f32, f32, u32); 2] = [(10.0, 8.0, 0x151a1d), (5.0, 4.0, 0x1b2024)];
 
 /// Caption of the disabled pill that replaces a timed-out card's actions.
 const TIMED_OUT_LABEL: &str = "Timed out";
@@ -186,6 +195,37 @@ fn icon_key(id: i64) -> String {
     format!("center-{id}")
 }
 
+/// Paint the sheets peeking out below a collapsed group's card at `card`.
+fn draw_peeks(list: &mut DrawList, card: GRect) {
+    for (inset, drop, fill) in PEEKS {
+        let bottom = card.bottom() + drop;
+        card::paint_surface(
+            list,
+            GRect::new(
+                card.x + inset,
+                bottom - PEEK_H,
+                card.width - inset * 2.0,
+                PEEK_H,
+            ),
+            surface(
+                Background::Solid(hex(fill)),
+                EdgeWidths::uniform(BORDER),
+                0x030405,
+            ),
+            &[
+                shadow(0.0, 2.0, 4.0, rgba8([0, 0, 0], 0.55), false),
+                shadow(0.0, 1.0, 0.0, rgba8([255, 255, 255], 0.04), true),
+            ],
+            |_| {},
+        );
+    }
+}
+
+/// A message on one line, for a group's list of arrivals.
+fn one_line(message: &str) -> String {
+    message.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Smoothstep easing for the hover-expand animation.
 fn ease(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
@@ -259,6 +299,22 @@ struct CenterFrameState {
     hovered_action: Option<(i64, usize)>,
     /// The pointer is over the hovered card's × key.
     hovered_dismiss: bool,
+    /// Every arrival of the hovered card (just its own ID when it never
+    /// repeated), which its × key and Dismiss All remove.
+    hovered_group: Vec<i64>,
+    /// The hovered card's repeat key, when it stands for several arrivals.
+    hovered_key: Option<RepeatKey>,
+    /// The pointer is over an expanded group's Dismiss All / Show less key.
+    hovered_dismiss_all: bool,
+    hovered_show_less: bool,
+    /// The listed arrival whose × key the pointer is over.
+    hovered_arrival: Option<i64>,
+    /// What a click on the hovered card's body does: a collapsed group
+    /// opens, and a card with nothing left to act on goes away. The rest
+    /// go through their × key, as on the popup.
+    hovered_body_click: Option<CenterClick>,
+    /// Groups listing their arrivals.
+    expanded_groups: HashSet<RepeatKey>,
     expand_states: std::collections::HashMap<i64, f32>,
     icon_ids: HashSet<i64>,
 }
@@ -277,6 +333,13 @@ impl CenterFrameState {
             hovered_dnd: false,
             hovered_action: None,
             hovered_dismiss: false,
+            hovered_group: Vec::new(),
+            hovered_key: None,
+            hovered_dismiss_all: false,
+            hovered_show_less: false,
+            hovered_arrival: None,
+            hovered_body_click: None,
+            expanded_groups: HashSet::new(),
             expand_states: std::collections::HashMap::new(),
             icon_ids: HashSet::new(),
         }
@@ -384,13 +447,25 @@ impl CenterFrameState {
             self.scroll_offset = self.scroll_offset.clamp(0.0, max_scroll);
 
             list.push_clip_viewport(GRect::new(x + BORDER, BODY_Y, inner_w, body_h));
+            let now = Utc::now();
             let mut y = BODY_Y + BODY_PAD - self.scroll_offset;
-            for notification in notifications {
-                let view = self.view(notification);
+            for group in repeats::group(notifications) {
+                let notification = group.newest();
+                let view = self.group_view(&group, now);
                 let expand_t = self.expand_t(notification.id);
                 let card_h = card::card_height(list, theme, &view, CARD_W, expand_t);
                 let rect = GRect::new(x + CARD_X, y, CARD_W, card_h);
-                list.push_debug_scope_rect(format!("center.card.{}", notification.id), rect);
+                let peeks = self.shows_peeks(&group);
+                let item = GRect::new(
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height + if peeks { GROUP_PEEK } else { 0.0 },
+                );
+                list.push_debug_scope_rect(format!("center.card.{}", notification.id), item);
+                if peeks {
+                    draw_peeks(list, rect);
+                }
                 card::draw_card(
                     list,
                     theme,
@@ -404,7 +479,7 @@ impl CenterFrameState {
                     },
                 );
                 list.pop_debug_scope();
-                y += card_h + CARD_GAP;
+                y += item.height + CARD_GAP;
             }
             list.pop_clip();
 
@@ -418,8 +493,79 @@ impl CenterFrameState {
         list.pop_transform();
     }
 
-    /// The card for a stored notification.
-    fn view<'a>(&self, notif: &'a StoredNotification) -> CardView<'a> {
+    /// Whether `group` is listing its arrivals.
+    fn is_expanded(&self, group: &Group) -> bool {
+        group.count() > 1
+            && group
+                .key()
+                .is_some_and(|key| self.expanded_groups.contains(&key))
+    }
+
+    /// Whether a collapsed group's edges peek out below its card.
+    fn shows_peeks(&self, group: &Group) -> bool {
+        group.count() > 1 && !self.is_expanded(group)
+    }
+
+    /// The card for a group: its newest arrival, counting the rest, and
+    /// listing them while expanded.
+    fn group_view<'a>(&self, group: &Group<'a>, now: DateTime<Utc>) -> CardView<'a> {
+        let notif = group.newest();
+        let mut view = self.notification_view(notif);
+        if group.count() < 2 {
+            return view;
+        }
+        view.repeats = group.count();
+        let age = format!(
+            "{} · {}",
+            repeats::since_note(group, now),
+            format_time_ago(notif.created_at)
+        );
+        view.meta = card::meta_text(
+            &notif.payload.source,
+            view.via_server,
+            &notif.server_label,
+            notif.payload.exclusive,
+            Some(&age),
+        );
+        if self.is_expanded(group) {
+            view.arrivals = Some(ArrivalList {
+                rows: group
+                    .arrivals
+                    .iter()
+                    .take(repeats::LISTED_ARRIVALS)
+                    .map(|n| ArrivalRow {
+                        time: repeats::clock(n.created_at, now),
+                        message: one_line(&n.payload.message),
+                    })
+                    .collect(),
+                earlier: repeats::earlier_note(group, now),
+            });
+        }
+        view
+    }
+
+    /// Height a group takes in the list: its card, plus the peeking edges
+    /// while collapsed.
+    fn item_height(
+        &self,
+        list: &mut DrawList,
+        theme: &Theme,
+        group: &Group,
+        now: DateTime<Utc>,
+    ) -> f32 {
+        let view = self.group_view(group, now);
+        let card_h =
+            card::card_height(list, theme, &view, CARD_W, self.expand_t(group.newest().id));
+        card_h
+            + if self.shows_peeks(group) {
+                GROUP_PEEK
+            } else {
+                0.0
+            }
+    }
+
+    /// The card for one stored notification.
+    fn notification_view<'a>(&self, notif: &'a StoredNotification) -> CardView<'a> {
         let via_server = card::via_server(&notif.server_key, &notif.server_label);
         CardView {
             kind: CardKind::Center,
@@ -462,6 +608,8 @@ impl CenterFrameState {
                     .collect()
             },
             ongoing: notif.ongoing,
+            repeats: 1,
+            arrivals: None,
         }
     }
 
@@ -551,48 +699,13 @@ impl CenterState {
     }
 
     /// Returns the clicked element, if any.
-    pub fn on_click(&self, store: &SharedStore) -> Option<CenterClick> {
-        let (cx, cy) = self.frame.cursor_pos;
-        let cx = cx as f32 - self.frame.slide_offset();
+    pub fn on_click(&self) -> Option<CenterClick> {
+        self.frame.click()
+    }
 
-        if self.frame.hovered_dnd {
-            return Some(CenterClick::ToggleDnd);
-        }
-
-        // Close button (top-right)
-        if self.frame.hovered_close {
-            return Some(CenterClick::Close);
-        }
-
-        // Clear All button
-        if self.frame.hovered_clear_all {
-            return Some(CenterClick::ClearAll);
-        }
-
-        // Action button
-        if let Some((id, idx)) = self.frame.hovered_action {
-            return Some(CenterClick::Action(id, idx));
-        }
-
-        let id = self.frame.hovered_card_id?;
-        if self.frame.hovered_dismiss {
-            return Some(CenterClick::Dismiss(id));
-        }
-
-        // A click on the card body dismisses only cards with nothing left to
-        // act on; the rest go through their × key, as on the popup.
-        if (0.0..=CENTER_W).contains(&cx)
-            && cy as f32 > BODY_Y
-            && (cy as f32) < footer_y(self.frame.panel_h)
-        {
-            let store = store.read().unwrap();
-            let notif = store.list().iter().find(|n| n.id == id)?;
-            if self.frame.view(notif).body_click_dismisses() {
-                return Some(CenterClick::Dismiss(id));
-            }
-        }
-
-        None
+    /// Show or hide a group's list of arrivals.
+    pub fn toggle_group(&mut self, key: RepeatKey) {
+        self.frame.toggle_group(key);
     }
 
     /// Register icons (in the shared atlas) for notifications that don't have one
@@ -666,6 +779,7 @@ impl CenterState {
 
         let store_guard = store.read().unwrap();
         let notifications = store_guard.list();
+        self.frame.prune_expanded(notifications);
         let (cx, cy) = self.frame.cursor_pos;
         self.frame.update_hover(
             notifications,
@@ -680,6 +794,34 @@ impl CenterState {
 }
 
 impl CenterFrameState {
+    /// What a click does where the pointer was last seen: one of the keys
+    /// under it, or the card body's own click.
+    fn click(&self) -> Option<CenterClick> {
+        if self.hovered_dnd {
+            return Some(CenterClick::ToggleDnd);
+        }
+        if self.hovered_close {
+            return Some(CenterClick::Close);
+        }
+        if self.hovered_clear_all {
+            return Some(CenterClick::ClearAll);
+        }
+        if let Some((id, idx)) = self.hovered_action {
+            return Some(CenterClick::Action(id, idx));
+        }
+        if let Some(id) = self.hovered_arrival {
+            return Some(CenterClick::Dismiss(vec![id]));
+        }
+        if self.hovered_show_less {
+            return self.hovered_key.clone().map(CenterClick::ToggleGroup);
+        }
+        // The × key and Dismiss All take every arrival a card stands for.
+        if self.hovered_dismiss || self.hovered_dismiss_all {
+            return Some(CenterClick::Dismiss(self.hovered_group.clone()));
+        }
+        self.hovered_body_click.clone()
+    }
+
     fn draw_header(&self, list: &mut DrawList, theme: &Theme, x_offset: f32, count: usize) {
         let s = StyleResolver::new(theme);
         // Content is centred above the header's 1 px bottom border.
@@ -780,6 +922,12 @@ impl CenterFrameState {
         self.hovered_dnd = false;
         self.hovered_action = None;
         self.hovered_dismiss = false;
+        self.hovered_group.clear();
+        self.hovered_key = None;
+        self.hovered_dismiss_all = false;
+        self.hovered_show_less = false;
+        self.hovered_arrival = None;
+        self.hovered_body_click = None;
 
         if dnd_switch_rect(theme, 0.0, self.panel_h).contains(cx, cy) {
             self.hovered_dnd = true;
@@ -802,29 +950,104 @@ impl CenterFrameState {
             return;
         }
 
+        let now = Utc::now();
         let mut y = BODY_Y + BODY_PAD - self.scroll_offset;
-        for notif in notifications {
-            let view = self.view(notif);
+        for group in repeats::group(notifications) {
+            let notif = group.newest();
+            let view = self.group_view(&group, now);
             let card_h = card::card_height(list, theme, &view, CARD_W, self.expand_t(notif.id));
             let rect = GRect::new(CARD_X, y, CARD_W, card_h);
             if rect.contains(cx, cy) {
-                self.hovered_card_id = Some(notif.id);
-                if card::close_rect(theme, rect).contains(cx, cy) {
-                    self.hovered_dismiss = true;
-                    return;
-                }
-                if notif.timed_out {
-                    // The pill stands in for the actions; it isn't one of them.
-                    return;
-                }
-                self.hovered_action = card::action_rects(list, theme, &view, rect)
-                    .iter()
-                    .position(|r| r.contains(cx, cy))
-                    .map(|i| (notif.id, i));
+                self.hover_card(list, theme, &group, &view, rect, cx, cy);
                 return;
             }
-            y += card_h + CARD_GAP;
+            y += card_h
+                + if self.shows_peeks(&group) {
+                    GROUP_PEEK
+                } else {
+                    0.0
+                }
+                + CARD_GAP;
         }
+    }
+
+    /// Note what the pointer at (`cx`, `cy`) is over inside `group`'s card,
+    /// drawn as `view` at `rect`.
+    #[allow(clippy::too_many_arguments)]
+    fn hover_card(
+        &mut self,
+        list: &mut DrawList,
+        theme: &Theme,
+        group: &Group,
+        view: &CardView,
+        rect: GRect,
+        cx: f32,
+        cy: f32,
+    ) {
+        let notif = group.newest();
+        self.hovered_card_id = Some(notif.id);
+        self.hovered_group = group.ids();
+        self.hovered_key = group.key().filter(|_| group.count() > 1);
+        if card::close_rect(theme, rect).contains(cx, cy) {
+            self.hovered_dismiss = true;
+            return;
+        }
+        if let Some(keys) = card::group_key_rects(list, theme, view, rect) {
+            if keys.dismiss_all.contains(cx, cy) {
+                self.hovered_dismiss_all = true;
+                return;
+            }
+            if keys.show_less.contains(cx, cy) {
+                self.hovered_show_less = true;
+                return;
+            }
+        }
+        let rows = card::arrival_row_rects(list, theme, view, rect);
+        if let Some(i) = rows
+            .iter()
+            .position(|row| card::arrival_close_rect(theme, *row).contains(cx, cy))
+        {
+            self.hovered_arrival = Some(group.arrivals[i].id);
+            return;
+        }
+        if !notif.timed_out {
+            // A timed-out card's pill stands in for the actions; it isn't
+            // one of them.
+            self.hovered_action = card::action_rects(list, theme, view, rect)
+                .iter()
+                .position(|r| r.contains(cx, cy))
+                .map(|i| (notif.id, i));
+            if self.hovered_action.is_some() {
+                return;
+            }
+        }
+        self.hovered_body_click = if self.shows_peeks(group) {
+            self.hovered_key.clone().map(CenterClick::ToggleGroup)
+        } else if group.count() == 1 && view.body_click_dismisses() {
+            Some(CenterClick::Dismiss(vec![notif.id]))
+        } else {
+            None
+        };
+    }
+
+    /// Show or hide a group's list of arrivals.
+    fn toggle_group(&mut self, key: RepeatKey) {
+        if !self.expanded_groups.remove(&key) {
+            self.expanded_groups.insert(key);
+        }
+    }
+
+    /// Forget expanded groups that are gone or no longer repeat.
+    fn prune_expanded(&mut self, notifications: &[StoredNotification]) {
+        if self.expanded_groups.is_empty() {
+            return;
+        }
+        let live: HashSet<RepeatKey> = repeats::group(notifications)
+            .iter()
+            .filter(|g| g.count() > 1)
+            .filter_map(|g| g.key())
+            .collect();
+        self.expanded_groups.retain(|key| live.contains(key));
     }
 
     fn is_expand_animating(&self) -> bool {
@@ -843,8 +1066,11 @@ impl CenterFrameState {
     ) {
         const EXPAND_SPEED: f32 = 6.0;
 
-        for notif in notifications {
-            let overflows = card::message_overflows(list, theme, &self.view(notif), CARD_W);
+        let now = Utc::now();
+        for group in repeats::group(notifications) {
+            let notif = group.newest();
+            let view = self.group_view(&group, now);
+            let overflows = card::message_overflows(list, theme, &view, CARD_W);
             let is_hovered = self.hovered_card_id == Some(notif.id);
             let target = if is_hovered && overflows { 1.0 } else { 0.0 };
 
@@ -863,14 +1089,13 @@ impl CenterFrameState {
         list: &mut DrawList,
         theme: &Theme,
     ) -> f32 {
-        let cards: f32 = notifications
+        let now = Utc::now();
+        let groups = repeats::group(notifications);
+        let cards: f32 = groups
             .iter()
-            .map(|notif| {
-                let view = self.view(notif);
-                card::card_height(list, theme, &view, CARD_W, self.expand_t(notif.id))
-            })
+            .map(|group| self.item_height(list, theme, group, now))
             .sum();
-        let gaps = CARD_GAP * notifications.len().saturating_sub(1) as f32;
+        let gaps = CARD_GAP * groups.len().saturating_sub(1) as f32;
         BODY_PAD * 2.0 + cards + gaps
     }
 
@@ -926,13 +1151,17 @@ fn panel_height(surface_h: u32, scale: f64) -> f32 {
     (surface_h as f32 / scale as f32 - CENTER_MARGIN * 2.0).max(BODY_Y + FOOTER_H + BORDER)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CenterClick {
     Close,
     ClearAll,
     Action(i64, usize),
-    /// Remove a card: its × key, or a body click on a card with no actions.
-    Dismiss(i64),
+    /// Remove these arrivals: a card's × key or Dismiss All (every arrival
+    /// it stands for), a listed arrival's ×, or a body click on a card with
+    /// no actions.
+    Dismiss(Vec<i64>),
+    /// Show or hide a group's list of arrivals.
+    ToggleGroup(RepeatKey),
     /// The footer's do-not-disturb switch.
     ToggleDnd,
 }
@@ -1028,7 +1257,7 @@ mod tests {
         let notifications = [notif];
         let (mut list, mut state) = validate(&notifications, 0.0);
 
-        let view = state.view(&notifications[0]);
+        let view = state.notification_view(&notifications[0]);
         assert_eq!(view.actions.len(), 1);
         assert_eq!(view.actions[0].label, TIMED_OUT_LABEL);
         assert_eq!(view.actions[0].state, Some(ActionState::Disabled));
@@ -1062,7 +1291,7 @@ mod tests {
         let mut notif = stored(1, "FYI", &[]);
         notif.timed_out = true;
         let state = CenterFrameState::new(TEST_HEIGHT);
-        assert!(state.view(&notif).actions.is_empty());
+        assert!(state.notification_view(&notif).actions.is_empty());
     }
 
     fn validate(notifications: &[StoredNotification], scroll: f32) -> (DrawList, CenterFrameState) {
@@ -1154,7 +1383,7 @@ mod tests {
         let notifications = [stored(1, "Approve the deploy?", &["Approve"])];
         let (mut list, mut state) = validate(&notifications, 0.0);
         let theme = crate::ui::theme();
-        let view = state.view(&notifications[0]);
+        let view = state.notification_view(&notifications[0]);
         let h = card::card_height(&mut list, &theme, &view, CARD_W, 0.0);
         let rect = GRect::new(CARD_X, BODY_Y + BODY_PAD, CARD_W, h);
         let close = card::close_rect(&theme, rect);
@@ -1177,6 +1406,214 @@ mod tests {
             rect.y + 20.0,
         );
         assert!(!state.hovered_dismiss);
+    }
+
+    /// One arrival of the notification that keeps coming back, `minutes_ago`.
+    fn repeat(id: i64, minutes_ago: i64, message: &str) -> StoredNotification {
+        let mut notif = stored(id, message, &["Renew"]);
+        notif.payload.title = "AWS credentials renewed".to_string();
+        notif.created_at = Utc::now() - Duration::minutes(minutes_ago);
+        notif
+    }
+
+    /// Draw the frame again after `state` changed, checking it is clean.
+    fn rebuild(state: &mut CenterFrameState, notifications: &[StoredNotification]) -> DrawList {
+        let mut list = DrawList::with_font_system(shared_font_system());
+        state.build_frame(&mut list, &crate::ui::theme(), notifications, false);
+        let lints = LintConfig {
+            off_screen: false,
+            ..LintConfig::default()
+        };
+        DebugReport::measured(&mut list, window_rect())
+            .with_lints(&lints)
+            .assert_clean();
+        list
+    }
+
+    /// The first card in the list, as drawn: its view and its rect.
+    fn first_card<'a>(
+        state: &CenterFrameState,
+        list: &mut DrawList,
+        notifications: &'a [StoredNotification],
+    ) -> (CardView<'a>, GRect) {
+        let theme = crate::ui::theme();
+        let group = repeats::group(notifications).remove(0);
+        let view = state.group_view(&group, Utc::now());
+        let h = card::card_height(list, &theme, &view, CARD_W, 0.0);
+        (view, GRect::new(CARD_X, BODY_Y + BODY_PAD, CARD_W, h))
+    }
+
+    fn click_at(
+        state: &mut CenterFrameState,
+        list: &mut DrawList,
+        notifications: &[StoredNotification],
+        rect: GRect,
+    ) -> Option<CenterClick> {
+        let theme = crate::ui::theme();
+        state.update_hover(notifications, list, &theme, rect.x + 2.0, rect.y + 2.0);
+        state.click()
+    }
+
+    #[test]
+    fn repeats_collapse_into_one_card_with_a_count() {
+        let notifications = [
+            repeat(1, 90, "Renewed for profile one"),
+            stored(2, "Something else", &[]),
+            repeat(3, 60, "Renewed for profile two"),
+            repeat(4, 30, "Renewed for profile three"),
+        ];
+        let (mut list, state) = validate(&notifications, 0.0);
+        let report = DebugReport::measured(&mut list, window_rect());
+        let text = report.to_text();
+        assert!(text.contains("×3"), "{text}");
+        assert!(text.contains("3× since"), "{text}");
+        assert!(text.contains("Renewed for profile three"), "{text}");
+        assert!(!text.contains("Renewed for profile one"), "{text}");
+        assert!(report.node("center.card.4").is_some(), "{text}");
+        assert!(report.node("center.card.1").is_none(), "{text}");
+        // The header still counts every arrival.
+        assert!(report.node("\"4\"").is_some(), "{text}");
+
+        // The group takes its peeking edges' room, below the newest card.
+        let theme = crate::ui::theme();
+        let now = Utc::now();
+        let groups = repeats::group(&notifications);
+        assert_eq!(groups.len(), 2);
+        let heights: f32 = groups
+            .iter()
+            .map(|g| state.item_height(&mut list, &theme, g, now))
+            .sum();
+        assert_eq!(state.content_height, BODY_PAD * 2.0 + heights + CARD_GAP);
+        let group_card = card::card_height(
+            &mut list,
+            &theme,
+            &state.group_view(&groups[1], now),
+            CARD_W,
+            0.0,
+        );
+        assert_eq!(
+            state.item_height(&mut list, &theme, &groups[1], now),
+            group_card + GROUP_PEEK
+        );
+    }
+
+    #[test]
+    fn newest_card_comes_first() {
+        let notifications = [repeat(1, 30, "Older"), stored(2, "Newer", &[])];
+        let (mut list, mut state) = validate(&notifications, 0.0);
+        let (_, rect) = first_card(&state, &mut list, &notifications);
+        let theme = crate::ui::theme();
+        state.update_hover(
+            &notifications,
+            &mut list,
+            &theme,
+            rect.x + 20.0,
+            rect.y + 20.0,
+        );
+        assert_eq!(state.hovered_card_id, Some(2));
+    }
+
+    #[test]
+    fn a_groups_close_key_dismisses_every_arrival() {
+        let notifications = [repeat(1, 90, "a"), repeat(2, 60, "b"), repeat(3, 30, "c")];
+        let (mut list, mut state) = validate(&notifications, 0.0);
+        let (_, rect) = first_card(&state, &mut list, &notifications);
+        let close = card::close_rect(&crate::ui::theme(), rect);
+        assert_eq!(
+            click_at(&mut state, &mut list, &notifications, close),
+            Some(CenterClick::Dismiss(vec![3, 2, 1]))
+        );
+    }
+
+    #[test]
+    fn clicking_a_collapsed_group_lists_its_arrivals() {
+        let notifications = [
+            repeat(1, 90, "First renewal"),
+            repeat(2, 60, "Second renewal"),
+            repeat(3, 30, "Third renewal"),
+        ];
+        let (mut list, mut state) = validate(&notifications, 0.0);
+        let theme = crate::ui::theme();
+        let key = repeats::group(&notifications)[0].key().unwrap();
+        let (_, rect) = first_card(&state, &mut list, &notifications);
+        state.update_hover(
+            &notifications,
+            &mut list,
+            &theme,
+            rect.x + 20.0,
+            rect.y + 20.0,
+        );
+        assert_eq!(state.click(), Some(CenterClick::ToggleGroup(key.clone())));
+
+        state.toggle_group(key.clone());
+        let mut list = rebuild(&mut state, &notifications);
+        let text = DebugReport::measured(&mut list, window_rect()).to_text();
+        for expected in [
+            "Dismiss All 3",
+            card::SHOW_LESS,
+            "First renewal",
+            "Second renewal",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+
+        let (view, rect) = first_card(&state, &mut list, &notifications);
+        // An expanded group no longer peeks, and its body click does nothing.
+        assert_eq!(
+            state.item_height(
+                &mut list,
+                &theme,
+                &repeats::group(&notifications)[0],
+                Utc::now()
+            ),
+            rect.height
+        );
+        state.update_hover(
+            &notifications,
+            &mut list,
+            &theme,
+            rect.x + 20.0,
+            rect.y + 20.0,
+        );
+        assert_eq!(state.click(), None);
+
+        let rows = card::arrival_row_rects(&mut list, &theme, &view, rect);
+        assert_eq!(rows.len(), 3);
+        let row_close = card::arrival_close_rect(&theme, rows[1]);
+        assert_eq!(
+            click_at(&mut state, &mut list, &notifications, row_close),
+            Some(CenterClick::Dismiss(vec![2]))
+        );
+
+        let keys = card::group_key_rects(&mut list, &theme, &view, rect).unwrap();
+        assert_eq!(
+            click_at(&mut state, &mut list, &notifications, keys.dismiss_all),
+            Some(CenterClick::Dismiss(vec![3, 2, 1]))
+        );
+        assert_eq!(
+            click_at(&mut state, &mut list, &notifications, keys.show_less),
+            Some(CenterClick::ToggleGroup(key.clone()))
+        );
+
+        // Once the group stops repeating, it forgets it was open.
+        state.prune_expanded(&notifications[2..]);
+        assert!(state.expanded_groups.is_empty());
+    }
+
+    #[test]
+    fn a_single_card_without_actions_goes_away_on_a_body_click() {
+        let notifications = [stored(1, "FYI", &[])];
+        let (mut list, mut state) = validate(&notifications, 0.0);
+        let (_, rect) = first_card(&state, &mut list, &notifications);
+        let theme = crate::ui::theme();
+        state.update_hover(
+            &notifications,
+            &mut list,
+            &theme,
+            rect.x + 20.0,
+            rect.y + 20.0,
+        );
+        assert_eq!(state.click(), Some(CenterClick::Dismiss(vec![1])));
     }
 
     #[test]
@@ -1273,6 +1710,37 @@ mod tests {
         let pixels = gpu.capture_on(&list, size, wgpu_gameui::Srgb::TRANSPARENT);
         write_png(output.join("frame.png"), &pixels, size).expect("write center screenshot");
         println!("wrote {}", output.join("frame.png").display());
+
+        // A group of repeats, collapsed and then listing its arrivals.
+        let repeats: Vec<_> = (0..7)
+            .map(|i| {
+                let mut notif = repeat(
+                    10 + i,
+                    (7 - i) * 30,
+                    &format!("Credentials for profile dev-{i} renewed, valid for another hour."),
+                );
+                notif.payload.status = "info".to_string();
+                notif
+            })
+            .chain([stored(20, "A card below the group.", &[])].map(|mut n| {
+                n.created_at = Utc::now() - Duration::minutes(300);
+                n
+            }))
+            .collect();
+        for (name, expanded) in [("grouped", false), ("grouped-expanded", true)] {
+            let mut list = gpu.draw_list();
+            let mut state = CenterFrameState::new(TEST_HEIGHT);
+            state.slide_t = 1.0;
+            if expanded {
+                state.toggle_group(repeats::group(&repeats)[0].key().unwrap());
+            }
+            state.build_frame(&mut list, &crate::ui::theme(), &repeats, false);
+            DebugReport::measured(&mut list, window).assert_clean();
+            let pixels = gpu.capture_on(&list, size, wgpu_gameui::Srgb::TRANSPARENT);
+            let path = output.join(format!("{name}.png"));
+            write_png(&path, &pixels, size).expect("write grouped screenshot");
+            println!("wrote {}", path.display());
+        }
 
         // The empty state.
         let mut list = gpu.draw_list();

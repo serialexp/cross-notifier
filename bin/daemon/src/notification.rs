@@ -112,6 +112,17 @@ pub struct Notification {
 
     /// Action button states.
     pub action_states: Vec<ActionState>,
+
+    /// Earlier arrivals of this same notification (see `repeats`), oldest
+    /// first, folded into this toast while it was on screen.
+    pub earlier: Vec<Arrival>,
+}
+
+/// One arrival of a repeated notification.
+#[derive(Debug, Clone)]
+pub struct Arrival {
+    pub payload: NotificationPayload,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -152,7 +163,21 @@ impl Notification {
             expires_at,
             expanded: false,
             action_states: vec![ActionState::Idle; action_count],
+            earlier: Vec::new(),
         }
+    }
+
+    /// How many times this notification arrived while its toast showed.
+    pub fn repeat_count(&self) -> usize {
+        self.earlier.len() + 1
+    }
+
+    /// Every arrival folded into this toast, oldest first, this one last.
+    pub fn arrivals(&self) -> impl Iterator<Item = (&NotificationPayload, DateTime<Utc>)> {
+        self.earlier
+            .iter()
+            .map(|a| (&a.payload, a.created_at))
+            .chain(std::iter::once((&self.payload, self.created_at)))
     }
 
     pub fn is_expired(&self) -> bool {
@@ -207,6 +232,52 @@ impl NotificationQueue {
         let notification = Notification::from_payload(id, server_key, server_label, payload);
         self.notifications.push(notification);
         id
+    }
+
+    /// The local ID of the toast on screen that `payload` repeats and can
+    /// take in, if any. A notification with a stable id never repeats. A
+    /// toast with an action still running isn't bumped (its result would
+    /// land on the new arrival), nor is one whose repeat differs in icon
+    /// (the toast keeps the icon it has) or in being stored on expiry (all
+    /// arrivals expire together).
+    pub fn find_repeat(&self, server_key: &str, payload: &NotificationPayload) -> Option<i64> {
+        let key = crate::repeats::repeat_key(server_key, payload)?;
+        self.notifications
+            .iter()
+            .find(|n| {
+                crate::repeats::repeat_key(&n.server_key, &n.payload).as_ref() == Some(&key)
+                    && !n.action_states.contains(&ActionState::Loading)
+                    && n.payload.store_on_expire == payload.store_on_expire
+                    && n.payload.icon_data == payload.icon_data
+                    && n.payload.icon_href == payload.icon_href
+                    && n.payload.icon_path == payload.icon_path
+            })
+            .map(|n| n.id)
+    }
+
+    /// Fold a repeat into toast `id` (from [`Self::find_repeat`]): it counts
+    /// one more arrival, shows the newest message and runs its full time
+    /// again. Returns whether the toast was still there.
+    pub fn bump_repeat(
+        &mut self,
+        id: i64,
+        server_label: String,
+        payload: NotificationPayload,
+    ) -> bool {
+        let Some(toast) = self.get_mut(id) else {
+            return false;
+        };
+        let now = Utc::now();
+        let previous = std::mem::replace(&mut toast.payload, payload);
+        toast.earlier.push(Arrival {
+            payload: previous,
+            created_at: toast.created_at,
+        });
+        toast.created_at = now;
+        toast.expires_at = expires_at_for(&toast.payload, now);
+        toast.action_states = vec![ActionState::Idle; toast.payload.actions.len()];
+        toast.server_label = server_label;
+        true
     }
 
     /// Refresh an existing stable notification without extending its original
@@ -279,6 +350,11 @@ impl NotificationQueue {
             .map(|expiry| (expiry - now).to_std().unwrap_or(std::time::Duration::ZERO))
     }
 
+    #[cfg(test)]
+    fn visible_mut_for_test(&mut self) -> &mut [Notification] {
+        &mut self.notifications
+    }
+
     pub fn get_mut(&mut self, id: i64) -> Option<&mut Notification> {
         self.notifications.iter_mut().find(|n| n.id == id)
     }
@@ -338,6 +414,73 @@ mod tests {
         assert!(queue.remove_by_key("https://one", "am-1").is_some());
         assert_eq!(queue.len(), 1);
         assert_eq!(queue.visible()[0].server_key, "https://two");
+    }
+
+    fn repeat(source: &str, title: &str, message: &str) -> NotificationPayload {
+        serde_json::from_value(serde_json::json!({
+            "source": source,
+            "title": title,
+            "message": message,
+            "duration": 60
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_repeat_bumps_the_toast_on_screen_instead_of_stacking() {
+        let mut queue = NotificationQueue::new();
+        let id = queue.add("s".into(), "S".into(), repeat("aws", "Renewed", "first"));
+        let first_at = queue.visible()[0].created_at;
+        queue.visible_mut_for_test()[0].expires_at = Some(Utc::now());
+
+        let second = repeat("aws", "Renewed", "second");
+        assert_eq!(queue.find_repeat("s", &second), Some(id));
+        assert!(queue.bump_repeat(id, "S".into(), second));
+        assert_eq!(queue.len(), 1);
+        let toast = &queue.visible()[0];
+        assert_eq!(toast.repeat_count(), 2);
+        assert_eq!(toast.message(), "second");
+        assert!(toast.expires_at.unwrap() > Utc::now() + chrono::Duration::seconds(50));
+        let arrivals: Vec<_> = toast
+            .arrivals()
+            .map(|(p, at)| (p.message.clone(), at))
+            .collect();
+        assert_eq!(arrivals[0], ("first".to_string(), first_at));
+        assert_eq!(arrivals[1].0, "second");
+    }
+
+    #[test]
+    fn only_the_same_notification_bumps_a_toast() {
+        let mut queue = NotificationQueue::new();
+        queue.add("s".into(), "S".into(), repeat("aws", "Renewed", ""));
+        for (server, payload) in [
+            ("other", repeat("aws", "Renewed", "")),
+            ("s", repeat("gcp", "Renewed", "")),
+            ("s", repeat("aws", "Expired", "")),
+            ("s", payload("x-1", "Renewed")),
+        ] {
+            assert_eq!(queue.find_repeat(server, &payload), None);
+        }
+        assert_eq!(queue.visible()[0].repeat_count(), 1);
+    }
+
+    #[test]
+    fn a_toast_takes_in_a_repeat_only_when_it_would_look_and_expire_the_same() {
+        let mut queue = NotificationQueue::new();
+        let id = queue.add("s".into(), "S".into(), repeat("aws", "Renewed", ""));
+        let mut other_icon = repeat("aws", "Renewed", "");
+        other_icon.icon_href = "https://example.test/icon.png".to_string();
+        let mut not_stored = repeat("aws", "Renewed", "");
+        not_stored.store_on_expire = !not_stored.store_on_expire;
+        for payload in [other_icon, not_stored] {
+            assert_eq!(queue.find_repeat("s", &payload), None);
+        }
+
+        let same = repeat("aws", "Renewed", "");
+        assert_eq!(queue.find_repeat("s", &same), Some(id));
+        // Not while one of its actions is still running.
+        queue.visible_mut_for_test()[0].action_states = vec![ActionState::Loading];
+        assert_eq!(queue.find_repeat("s", &same), None);
     }
 
     #[test]

@@ -74,6 +74,28 @@ pub const KEY_PAD_X: f32 = 10.0;
 const ACTION_KEY_H: f32 = 21.0;
 /// A running action's key is at least this wide while it shows busy dots.
 const LOADING_KEY_MIN_W: f32 = 60.0;
+/// The repeat chip ("×7") after a repeated notification's title: a sunken
+/// mono label with 2 px / 5 px / 3 px padding.
+const CHIP_SIZE: f32 = 9.5;
+const CHIP_PAD_X: f32 = 5.0;
+const CHIP_PAD_T: f32 = 2.0;
+const CHIP_PAD_B: f32 = 3.0;
+/// An expanded group's arrivals: a sunken well 5 px under the metadata, of
+/// 22 px rows with the time in a 34 px column 8 px from the message, and
+/// room on the right for a row's × key, 3 px in.
+const LIST_MARGIN: f32 = 5.0;
+const LIST_BORDER: f32 = 1.0;
+const ROW_H: f32 = 22.0;
+const ROW_PAD_L: f32 = 8.0;
+const ROW_PAD_R: f32 = 24.0;
+const ROW_GAP: f32 = 8.0;
+const ROW_TIME_W: f32 = 34.0;
+const ROW_SIZE: f32 = 10.5;
+const ROW_CLOSE_INSET_R: f32 = 3.0;
+const ROW_CLOSE_INSET_T: f32 = 2.0;
+/// The expanded group's Show less key: a ghost key with 8 px side padding.
+const SHOW_LESS_PAD_X: f32 = 8.0;
+pub const SHOW_LESS: &str = "Show less";
 
 /// The popup's drop shadow. The design's sheet shadow (40px blur, 16px drop)
 /// needs ~76px of empty window around every card; this keeps its colour but
@@ -166,6 +188,27 @@ pub struct CardAction<'a> {
     pub state: Option<ActionState>,
 }
 
+/// One listed arrival of a repeated notification.
+#[derive(Debug, Clone)]
+pub struct ArrivalRow {
+    pub time: String,
+    pub message: String,
+}
+
+/// An expanded group's arrivals, newest first, listed under its metadata.
+#[derive(Debug, Clone, Default)]
+pub struct ArrivalList {
+    pub rows: Vec<ArrivalRow>,
+    /// The line summing up older arrivals: "+ 2 earlier, from 09:12".
+    pub earlier: Option<String>,
+}
+
+impl ArrivalList {
+    fn lines(&self) -> usize {
+        self.rows.len() + usize::from(self.earlier.is_some())
+    }
+}
+
 /// Everything a card shows, independent of where it comes from (a live popup
 /// [`Notification`] or a stored center entry).
 #[derive(Debug, Clone)]
@@ -185,6 +228,12 @@ pub struct CardView<'a> {
     pub actions: Vec<CardAction<'a>>,
     /// An ongoing notification: the title carries an "ongoing" badge.
     pub ongoing: bool,
+    /// How many times the notification arrived; more than once puts a ×N
+    /// chip after the title.
+    pub repeats: usize,
+    /// An expanded group: its arrivals listed under the metadata, and
+    /// Dismiss All / Show less keys after the actions.
+    pub arrivals: Option<ArrivalList>,
 }
 
 impl<'a> CardView<'a> {
@@ -221,7 +270,14 @@ impl<'a> CardView<'a> {
                 .then(|| format!("popup-{}", notification.id)),
             actions,
             ongoing: false,
+            repeats: notification.repeat_count(),
+            arrivals: None,
         }
+    }
+
+    /// Caption of an expanded group's key that removes every arrival.
+    pub fn dismiss_all_label(&self) -> String {
+        format!("Dismiss All {}", self.repeats)
     }
 
     /// Whether a click on the card body dismisses it. Cards with actions only
@@ -307,8 +363,13 @@ struct Layout {
     meta_h: f32,
     /// Width taken by the server icon (and its gap) before the metadata text.
     meta_icon_w: f32,
-    /// Height of the action row (0 without actions).
+    /// Height of the action row (0 without actions or group keys).
     action_h: f32,
+    /// Height of an expanded group's list of arrivals (0 without one).
+    list_h: f32,
+    /// Width of the list's time column: the design's 34 px, or the widest
+    /// time when one names an earlier day.
+    time_w: f32,
     has_body: bool,
     has_icon: bool,
 }
@@ -328,15 +389,19 @@ impl Layout {
         } else {
             0.0
         };
-        let title_w = (text_w - TITLE_PAD_R - badge_w).max(1.0);
+        let chip = (view.repeats > 1).then(|| chip_size(list, s, view.repeats));
+        let chip_w = chip.map_or(0.0, |(w, _)| BADGE_GAP + w);
+        let title_w = (text_w - TITLE_PAD_R - badge_w - chip_w).max(1.0);
         let title_text_h = list
             .measure_block(&title_block(s, view.title, 0.0, 0.0, title_w))
             .1;
-        let title_h = if view.ongoing {
-            title_text_h.max(Badge::new(BadgeTone::Draft).height())
-        } else {
-            title_text_h
-        };
+        let mut title_h = title_text_h;
+        if view.ongoing {
+            title_h = title_h.max(Badge::new(BadgeTone::Draft).height());
+        }
+        if let Some((_, h)) = chip {
+            title_h = title_h.max(h);
+        }
         let has_body = !view.message.trim().is_empty();
         let body_line_h = s.text_size(TextSize::Row) * BODY_LEADING;
         let body_full_h = if has_body {
@@ -360,10 +425,22 @@ impl Layout {
                 (text_w - meta_icon_w).max(1.0),
             ))
             .1;
-        let action_h = if view.actions.is_empty() {
+        let action_h = if view.actions.is_empty() && view.arrivals.is_none() {
             0.0
         } else {
             ACTION_KEY_H
+        };
+        let (list_h, time_w) = match &view.arrivals {
+            Some(arrivals) => (
+                LIST_BORDER * 2.0 + ROW_H * arrivals.lines() as f32,
+                arrivals.rows.iter().fold(ROW_TIME_W, |w, row| {
+                    w.max(
+                        list.measure_block(&row_time_block(s, &row.time, 0.0, 0.0))
+                            .0,
+                    )
+                }),
+            ),
+            None => (0.0, 0.0),
         };
         Self {
             kind,
@@ -378,9 +455,22 @@ impl Layout {
             meta_h,
             meta_icon_w,
             action_h,
+            list_h,
+            time_w,
             has_body,
             has_icon,
         }
+    }
+
+    /// Where an expanded group's list of arrivals sits on a card drawn at
+    /// `rect`: above the action row, like the keys measured from the bottom.
+    fn list_rect(&self, rect: Rect) -> Option<Rect> {
+        (self.list_h > 0.0).then(|| {
+            let [_, _, pad_b, _] = self.kind.padding();
+            let actions_top = rect.bottom() - BORDER - pad_b - self.action_h;
+            let y = actions_top - TEXT_GAP - ACTION_MARGIN - self.list_h;
+            Rect::new(self.text_x, y, self.text_w, self.list_h)
+        })
     }
 
     fn overflows(&self) -> bool {
@@ -405,14 +495,20 @@ impl Layout {
         }
     }
 
-    /// Height of the metadata line plus the action row under it.
+    /// Height of the metadata line plus the list of arrivals and the
+    /// action row under it.
     fn footer_h(&self) -> f32 {
+        let arrivals = if self.list_h > 0.0 {
+            TEXT_GAP + LIST_MARGIN + self.list_h
+        } else {
+            0.0
+        };
         let actions = if self.action_h > 0.0 {
             TEXT_GAP + ACTION_MARGIN + self.action_h
         } else {
             0.0
         };
-        self.meta_h + actions
+        self.meta_h + arrivals + actions
     }
 
     /// Height of the title, body and footer rows.
@@ -476,6 +572,61 @@ fn meta_block(s: &StyleResolver, text: &str, x: f32, y: f32, w: f32) -> TextBloc
 
 fn close_key() -> IconKey {
     IconKey::new(PhosphorIcon::X, CLOSE_SIZE).tone(Tone::Ghost)
+}
+
+fn chip_block(s: &StyleResolver, text: &str, x: f32, y: f32) -> TextBlock {
+    s.mono_block(text, x, y, TextSize::Meta, Ink::Title)
+        .with_size(CHIP_SIZE)
+        .with_weight(Weight::MEDIUM)
+        .with_line_height(CHIP_SIZE)
+}
+
+fn chip_text(repeats: usize) -> String {
+    format!("×{repeats}")
+}
+
+/// Outer size of the repeat chip.
+fn chip_size(list: &mut DrawList, s: &StyleResolver, repeats: usize) -> (f32, f32) {
+    let w = list
+        .measure_block(&chip_block(s, &chip_text(repeats), 0.0, 0.0))
+        .0;
+    (w + CHIP_PAD_X * 2.0, CHIP_SIZE + CHIP_PAD_T + CHIP_PAD_B)
+}
+
+fn row_time_block(s: &StyleResolver, text: &str, x: f32, y: f32) -> TextBlock {
+    s.mono_block(text, x, y, TextSize::Meta, Ink::Muted)
+        .with_size(META_SIZE)
+        .with_line_height(META_SIZE * META_LEADING)
+}
+
+fn row_text_block(s: &StyleResolver, text: &str, ink: Ink, x: f32, y: f32, w: f32) -> TextBlock {
+    s.sans_block(text, x, y, TextSize::Dense, ink)
+        .with_size(ROW_SIZE)
+        .with_line_height(ROW_SIZE * TITLE_LEADING)
+        .with_max_width(w)
+        .with_ellipsis()
+}
+
+/// The style the Show less key is drawn under: the small key with 8 px
+/// side padding.
+fn show_less_overlay() -> StyleOverlay {
+    let mut overlay = key_overlay(ACTION_KEY_H);
+    overlay.set(StyleKey::KeyPadX, StyleValue::Scalar(SHOW_LESS_PAD_X));
+    overlay
+}
+
+fn show_less_key() -> Button {
+    Button::new(SHOW_LESS).tone(Tone::Ghost)
+}
+
+/// Rect of row `index` in the list of arrivals whose well is `well`.
+fn row_rect(well: Rect, index: usize) -> Rect {
+    Rect::new(
+        well.x + LIST_BORDER,
+        well.y + LIST_BORDER + ROW_H * index as f32,
+        well.width - LIST_BORDER * 2.0,
+        ROW_H,
+    )
 }
 
 /// The style keys on cards and the center header are drawn under: the
@@ -661,6 +812,173 @@ pub fn action_rects(list: &mut DrawList, theme: &Theme, view: &CardView, rect: R
         .collect()
 }
 
+/// The keys an expanded group adds to its action row, for a card drawn at
+/// `rect`.
+#[derive(Debug, Clone, Copy)]
+pub struct GroupKeys {
+    /// "Dismiss All 7", after the notification's own actions.
+    pub dismiss_all: Rect,
+    /// The ghost "Show less" key, at the row's right end.
+    pub show_less: Rect,
+}
+
+/// Rects of an expanded group's keys, or `None` for a card that lists no
+/// arrivals. Shared by drawing and click handling.
+pub fn group_key_rects(
+    list: &mut DrawList,
+    theme: &Theme,
+    view: &CardView,
+    rect: Rect,
+) -> Option<GroupKeys> {
+    view.arrivals.as_ref()?;
+    let overlay = key_overlay(ACTION_KEY_H);
+    let s = StyleResolver::with_overlay(theme, &overlay);
+    let layout = Layout::new(list, &s, view, rect.x, rect.width);
+    let [_, _, pad_b, _] = view.kind.padding();
+    let y = rect.bottom() - BORDER - pad_b - ACTION_KEY_H;
+    let x = action_rects(list, theme, view, rect)
+        .last()
+        .map_or(layout.text_x, |r| r.right() + ACTION_GAP_X);
+    let dismiss_w = Button::new(view.dismiss_all_label())
+        .intrinsic_size(list, &s)
+        .0;
+    let ghost = show_less_overlay();
+    let ghost_s = StyleResolver::with_overlay(theme, &ghost);
+    let show_less_w = show_less_key().intrinsic_size(list, &ghost_s).0;
+    Some(GroupKeys {
+        dismiss_all: Rect::new(x, y, dismiss_w, ACTION_KEY_H),
+        show_less: Rect::new(
+            layout.text_x + layout.text_w - show_less_w,
+            y,
+            show_less_w,
+            ACTION_KEY_H,
+        ),
+    })
+}
+
+/// Rects of the listed arrivals' rows (not the "earlier" line) on a card
+/// drawn at `rect`, newest first.
+pub fn arrival_row_rects(
+    list: &mut DrawList,
+    theme: &Theme,
+    view: &CardView,
+    rect: Rect,
+) -> Vec<Rect> {
+    let s = StyleResolver::new(theme);
+    let layout = Layout::new(list, &s, view, rect.x, rect.width);
+    match (&view.arrivals, layout.list_rect(rect)) {
+        (Some(arrivals), Some(well)) => (0..arrivals.rows.len())
+            .map(|i| row_rect(well, i))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Rect of the × key on a listed arrival's row: 3 px in from its right end.
+/// It only shows (and only takes clicks) while the row is hovered.
+pub fn arrival_close_rect(theme: &Theme, row: Rect) -> Rect {
+    let s = StyleResolver::new(theme);
+    let [w, h] = close_key().outer_size(&s);
+    Rect::new(
+        row.right() - ROW_CLOSE_INSET_R - w,
+        row.y + ROW_CLOSE_INSET_T,
+        w,
+        h,
+    )
+}
+
+/// Paint the sunken well listing a group's arrivals, highlighting row
+/// `hovered`.
+fn draw_arrivals(
+    list: &mut DrawList,
+    s: &StyleResolver,
+    arrivals: &ArrivalList,
+    well: Rect,
+    time_w: f32,
+    hovered: Option<usize>,
+) {
+    let surface = QuadStyle {
+        background: Background::Solid(hex(0x0b0d0f)),
+        border_widths: EdgeWidths::uniform(LIST_BORDER),
+        border_color: hex(0x050607),
+        corner_radii: CornerRadii::default(),
+    };
+    paint_surface(
+        list,
+        well,
+        surface,
+        &[shadow(0.0, 1.0, 3.0, black(0.6), true)],
+        |list| {
+            let lines = arrivals
+                .rows
+                .iter()
+                .map(|row| (Some(row.time.as_str()), row.message.as_str(), Ink::Row))
+                .chain(
+                    arrivals
+                        .earlier
+                        .iter()
+                        .map(|e| (None, e.as_str(), Ink::Muted)),
+                );
+            for (i, (time, text, ink)) in lines.enumerate() {
+                let r = row_rect(well, i);
+                if hovered == Some(i) {
+                    list.quad(r.x, r.y, r.width, r.height, white(0.035));
+                }
+                // Each row's faint bottom rule.
+                list.quad(r.x, r.bottom() - 1.0, r.width, 1.0, white(0.025));
+                let x = r.x + ROW_PAD_L;
+                if let Some(time) = time {
+                    let mut block = row_time_block(s, time, x, 0.0);
+                    block.y = r.y + (ROW_H - list.measure_block(&block).1) * 0.5;
+                    list.text(block);
+                }
+                let text_x = x + time_w + ROW_GAP;
+                let w = (r.right() - ROW_PAD_R - text_x).max(1.0);
+                let mut block = row_text_block(s, text, ink, text_x, 0.0, w);
+                block.y = r.y + (ROW_H - list.measure_block(&block).1) * 0.5;
+                list.text(block);
+            }
+        },
+    );
+}
+
+/// Draw the repeat chip after a title `title_w` wide, centred in the title
+/// row at `y`.
+fn draw_chip(
+    list: &mut DrawList,
+    s: &StyleResolver,
+    layout: &Layout,
+    view: &CardView,
+    y: f32,
+    title_w: f32,
+) {
+    let (w, h) = chip_size(list, s, view.repeats);
+    let rect = Rect::new(
+        layout.text_x + title_w + BADGE_GAP,
+        y + (layout.title_h - h) * 0.5,
+        w,
+        h,
+    );
+    let surface = QuadStyle {
+        background: Background::Solid(hex(0x0a0c0e)),
+        border_widths: EdgeWidths::uniform(0.0),
+        border_color: hex(0x000000),
+        corner_radii: CornerRadii::uniform(RADIUS),
+    };
+    let shadows = [
+        shadow(0.0, 1.0, 2.0, black(0.8), true),
+        shadow(0.0, 1.0, 0.0, white(0.07), false),
+    ];
+    paint_surface(list, rect, surface, &shadows, |list| {
+        list.text(chip_block(
+            s,
+            &chip_text(view.repeats),
+            rect.x + CHIP_PAD_X,
+            rect.y + CHIP_PAD_T,
+        ));
+    });
+}
+
 /// Rect of the × key on a card drawn at `rect`: its top-right corner, 5 px
 /// in. The key only shows (and only takes clicks) while the card is hovered.
 pub fn close_rect(theme: &Theme, rect: Rect) -> Rect {
@@ -681,6 +999,14 @@ pub fn draw_card(list: &mut DrawList, theme: &Theme, view: &CardView, paint: Car
     let layout = Layout::new(list, &s, view, rect.x, rect.width);
     let [pad_t, _, pad_b, _] = view.kind.padding();
     let shadows = card_shadows(view.kind, paint.behind);
+    let well = layout.list_rect(rect);
+    let cursor = paint.controls.filter(|_| paint.hovered);
+    let hovered_row = match (&view.arrivals, well, cursor) {
+        (Some(arrivals), Some(well), Some((mx, my))) => {
+            (0..arrivals.rows.len()).find(|&i| row_rect(well, i).contains(mx, my))
+        }
+        _ => None,
+    };
 
     paint_surface(
         list,
@@ -722,6 +1048,12 @@ pub fn draw_card(list: &mut DrawList, theme: &Theme, view: &CardView, paint: Car
                     y + (layout.title_h - badge.height()) * 0.5,
                     ONGOING_BADGE,
                 );
+            }
+            if view.repeats > 1 {
+                let title_w = list
+                    .measure_block(&title_block(&s, view.title, 0.0, 0.0, layout.title_w))
+                    .0;
+                draw_chip(list, &s, &layout, view, y, title_w);
             }
             y += layout.title_h;
 
@@ -768,6 +1100,9 @@ pub fn draw_card(list: &mut DrawList, theme: &Theme, view: &CardView, paint: Car
                 y,
                 (layout.text_w - layout.meta_icon_w).max(1.0),
             ));
+            if let (Some(arrivals), Some(well)) = (&view.arrivals, well) {
+                draw_arrivals(list, &s, arrivals, well, layout.time_w, hovered_row);
+            }
         },
     );
 
@@ -776,7 +1111,11 @@ pub fn draw_card(list: &mut DrawList, theme: &Theme, view: &CardView, paint: Car
     };
     let actions = action_rects(list, theme, view, rect);
     let close = paint.hovered.then(|| close_rect(theme, rect));
-    if actions.is_empty() && close.is_none() {
+    let group_keys = group_key_rects(list, theme, view, rect);
+    let row_close = hovered_row
+        .zip(well)
+        .map(|(i, well)| arrival_close_rect(theme, row_rect(well, i)));
+    if actions.is_empty() && close.is_none() && group_keys.is_none() {
         return;
     }
     let input = InputState {
@@ -795,6 +1134,19 @@ pub fn draw_card(list: &mut DrawList, theme: &Theme, view: &CardView, paint: Car
     }
     if let Some(r) = close {
         close_key().draw(r, &mut ctx);
+    }
+    if let Some(keys) = group_keys {
+        Button::new(view.dismiss_all_label()).draw(keys.dismiss_all, &mut ctx);
+    }
+    if let Some(r) = row_close {
+        close_key().draw(r, &mut ctx);
+    }
+    if let Some(keys) = group_keys {
+        let ghost = show_less_overlay();
+        let mut focus = FocusState::new();
+        let mut ctx = DrawContext::new(list, &mut focus, theme, &input, screen_w, screen_h)
+            .with_style(&ghost);
+        show_less_key().draw(keys.show_less, &mut ctx);
     }
     // Busy dots on the face of a running action's (held) key.
     let busy = busy_overlay(theme);
@@ -1037,6 +1389,29 @@ mod tests {
             report.to_text()
         );
         (layers, height)
+    }
+
+    #[test]
+    fn a_repeated_toast_counts_its_arrivals_after_the_title() {
+        let mut repeated = notification(1, "Renewed again", &[]);
+        let once = notification(2, "Renewed once", &[]);
+        for _ in 0..2 {
+            repeated.earlier.push(crate::notification::Arrival {
+                payload: repeated.payload.clone(),
+                created_at: chrono::Utc::now(),
+            });
+        }
+        let (mut layers, height) = validate(&[repeated], 0.0);
+        let text =
+            DebugReport::measured_layers(&mut layers, Rect::new(0.0, 0.0, FRAME_W, height.ceil()))
+                .to_text();
+        assert!(text.contains("×3"), "{text}");
+
+        let (mut layers, height) = validate(&[once], 0.0);
+        let text =
+            DebugReport::measured_layers(&mut layers, Rect::new(0.0, 0.0, FRAME_W, height.ceil()))
+                .to_text();
+        assert!(!text.contains("×"), "{text}");
     }
 
     #[test]

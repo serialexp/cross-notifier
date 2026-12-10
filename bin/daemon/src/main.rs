@@ -13,6 +13,7 @@ mod gpu;
 mod icon;
 mod notification;
 mod protocol;
+mod repeats;
 mod rules;
 mod server;
 mod settings;
@@ -492,11 +493,7 @@ impl App {
                 == Some(cross_notifier_core::NotificationLifecycle::Ongoing)
                 && !notification.payload.id.is_empty();
             if !ongoing {
-                self.store.write().unwrap().add_from_origin(
-                    notification.payload,
-                    notification.server_key,
-                    notification.server_label,
-                );
+                self.store_arrivals(&notification);
             }
         }
         self.expand_t = 0.0;
@@ -508,6 +505,20 @@ impl App {
         }
         if let Some(center) = &self.center {
             center.window.request_redraw();
+        }
+    }
+
+    /// Store every arrival folded into a toast in the center, each with the
+    /// time it arrived.
+    fn store_arrivals(&self, notification: &notification::Notification) {
+        let mut store = self.store.write().unwrap();
+        for (payload, arrived_at) in notification.arrivals() {
+            store.add_from_origin(
+                payload.clone(),
+                notification.server_key.clone(),
+                notification.server_label.clone(),
+                arrived_at,
+            );
         }
     }
 
@@ -662,10 +673,12 @@ impl App {
                     false,
                 );
             } else {
-                self.store
-                    .write()
-                    .unwrap()
-                    .add_from_origin(payload, server_key, server_label);
+                self.store.write().unwrap().add_from_origin(
+                    payload,
+                    server_key,
+                    server_label,
+                    Utc::now(),
+                );
             }
             self.tray_dirty = true;
             if is_ongoing {
@@ -692,10 +705,12 @@ impl App {
                     false,
                 );
             } else {
-                self.store
-                    .write()
-                    .unwrap()
-                    .add_from_origin(payload, server_key, server_label);
+                self.store.write().unwrap().add_from_origin(
+                    payload,
+                    server_key,
+                    server_label,
+                    Utc::now(),
+                );
             }
             self.tray_dirty = true;
             if is_ongoing {
@@ -704,17 +719,6 @@ impl App {
             self.needs_redraw = true;
             return;
         }
-
-        // Check if we need an async icon fetch before adding (borrows payload)
-        let needs_async = icon::needs_async_fetch(&payload);
-        let icon_href = if needs_async {
-            Some(payload.icon_href.clone())
-        } else {
-            None
-        };
-
-        // Try synchronous icon loading (base64 or file path)
-        let icon_image = icon::resolve_sync(&payload);
 
         if is_ongoing {
             self.store.write().unwrap().upsert_ongoing(
@@ -726,6 +730,20 @@ impl App {
                 true,
             );
         }
+        // A repeat of a toast still on screen bumps its count instead of
+        // stacking another, and keeps the toast's icon (it has the same one).
+        if let Some(id) = self.queue.find_repeat(&server_key, &payload) {
+            self.queue.bump_repeat(id, server_label, payload);
+            self.needs_redraw = true;
+            self.tray_dirty = true;
+            self.show_popup_surface();
+            return;
+        }
+
+        // Check if we need an async icon fetch before adding (borrows payload)
+        let icon_href = icon::needs_async_fetch(&payload).then(|| payload.icon_href.clone());
+        // Try synchronous icon loading (base64 or file path)
+        let icon_image = icon::resolve_sync(&payload);
         let id = self.queue.add(server_key, server_label, payload);
 
         // Set the sync-loaded icon on the notification
@@ -733,7 +751,7 @@ impl App {
             self.upload_icon(id, img);
         }
 
-        // Spawn async URL fetch if needed
+        // Spawn async URL fetch if needed.
         if let Some(url) = icon_href {
             let proxy = self.event_proxy.clone();
             self._runtime.spawn(async move {
@@ -1138,7 +1156,7 @@ impl App {
                 Some(c) => c,
                 None => return,
             };
-            center.on_click(&self.store)
+            center.on_click()
         };
 
         if let Some(click) = click {
@@ -1155,9 +1173,15 @@ impl App {
                 center::CenterClick::Action(id, idx) => {
                     self.execute_action(id, idx);
                 }
-                center::CenterClick::Dismiss(id) => {
-                    self.store.write().unwrap().remove(id);
+                center::CenterClick::Dismiss(ids) => {
+                    self.store.write().unwrap().remove_many(&ids);
                     self.tray_dirty = true;
+                    self.needs_redraw = true;
+                }
+                center::CenterClick::ToggleGroup(key) => {
+                    if let Some(center) = &mut self.center {
+                        center.toggle_group(key);
+                    }
                     self.needs_redraw = true;
                 }
             }
@@ -1641,11 +1665,7 @@ impl App {
                 ui.unregister_image(&format!("popup-{}", expired_notif.id));
             }
             if expired_notif.payload.store_on_expire && expired_notif.payload.lifecycle.is_none() {
-                self.store.write().unwrap().add_from_origin(
-                    expired_notif.payload.clone(),
-                    expired_notif.server_key.clone(),
-                    expired_notif.server_label.clone(),
-                );
+                self.store_arrivals(expired_notif);
             }
         }
         if !expired.is_empty() {

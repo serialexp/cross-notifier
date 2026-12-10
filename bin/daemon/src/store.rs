@@ -112,18 +112,20 @@ impl NotificationStore {
     /// Test/legacy convenience for adding a notification without origin data.
     #[cfg(test)]
     pub fn add(&mut self, payload: NotificationPayload, server_label: String) -> i64 {
-        self.add_from_origin(payload, String::new(), server_label)
+        self.add_from_origin(payload, String::new(), server_label, Utc::now())
     }
 
     /// Add a historical notification while preserving its stable origin for
-    /// scoped action routing and resolution.
+    /// scoped action routing and resolution. `arrived_at` is when it reached
+    /// this machine, which a toast that expires into the center keeps.
     pub fn add_from_origin(
         &mut self,
         payload: NotificationPayload,
         server_key: String,
         server_label: String,
+        arrived_at: DateTime<Utc>,
     ) -> i64 {
-        self.push_historical(payload, server_key, server_label, false)
+        self.push_historical(payload, server_key, server_label, arrived_at, false)
     }
 
     /// Add a notification whose response window the server closed before the
@@ -134,7 +136,7 @@ impl NotificationStore {
         server_key: String,
         server_label: String,
     ) -> i64 {
-        self.push_historical(payload, server_key, server_label, true)
+        self.push_historical(payload, server_key, server_label, Utc::now(), true)
     }
 
     fn push_historical(
@@ -142,6 +144,7 @@ impl NotificationStore {
         payload: NotificationPayload,
         server_key: String,
         server_label: String,
+        created_at: DateTime<Utc>,
         timed_out: bool,
     ) -> i64 {
         let id = self.next_id;
@@ -153,7 +156,7 @@ impl NotificationStore {
             server_label,
             ongoing: false,
             last_notified_at: None,
-            created_at: Utc::now(),
+            created_at,
             timed_out,
             errored_actions: HashSet::new(),
         });
@@ -282,6 +285,18 @@ impl NotificationStore {
         }
     }
 
+    /// Remove every listed notification (a repeated notification's arrivals)
+    /// at once. Returns how many were found.
+    pub fn remove_many(&mut self, ids: &[i64]) -> usize {
+        let before = self.notifications.len();
+        self.notifications.retain(|n| !ids.contains(&n.id));
+        let removed = before - self.notifications.len();
+        if removed > 0 {
+            self.save();
+        }
+        removed
+    }
+
     /// Remove all records matching a stable origin-scoped notification ID.
     pub fn remove_by_key(&mut self, server_key: &str, server_id: &str) -> bool {
         let before = self.notifications.len();
@@ -379,6 +394,35 @@ mod tests {
         assert_eq!(store.count(), 2);
         assert_eq!(store.list()[0].id, id1);
         assert_eq!(store.list()[1].id, id3);
+    }
+
+    #[test]
+    fn remove_many_takes_out_every_listed_arrival_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = make_test_store(dir.path());
+        let a = store.add(make_test_payload("Renewed", "1"), "s".into());
+        let b = store.add(make_test_payload("Other", "2"), "s".into());
+        let c = store.add(make_test_payload("Renewed", "3"), "s".into());
+
+        assert_eq!(store.remove_many(&[a, c, 999]), 2);
+        assert_eq!(store.list().len(), 1);
+        assert_eq!(store.list()[0].id, b);
+        assert_eq!(make_test_store(dir.path()).count(), 1);
+        assert_eq!(store.remove_many(&[a]), 0);
+    }
+
+    #[test]
+    fn an_added_notification_keeps_its_arrival_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = make_test_store(dir.path());
+        let arrived = Utc::now() - chrono::Duration::minutes(5);
+        let id = store.add_from_origin(
+            make_test_payload("Renewed", ""),
+            "s".into(),
+            "S".into(),
+            arrived,
+        );
+        assert_eq!(store.get(id).unwrap().created_at, arrived);
     }
 
     #[test]
@@ -636,7 +680,12 @@ mod tests {
             let mut store = NotificationStore::load(path.clone());
             let id = store.add_timed_out(payload.clone(), "https://one".into(), "One".into());
             assert!(store.get(id).unwrap().timed_out);
-            store.add_from_origin(payload.clone(), "https://two".into(), "Two".into());
+            store.add_from_origin(
+                payload.clone(),
+                "https://two".into(),
+                "Two".into(),
+                Utc::now(),
+            );
         }
         let mut store = NotificationStore::load(path.clone());
         assert!(store.list()[0].timed_out);
