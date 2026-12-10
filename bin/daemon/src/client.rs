@@ -72,6 +72,15 @@ pub struct ClientHandle {
     _task: tokio::task::JoinHandle<()>,
 }
 
+/// Dropping the handle stops the client at once: aborting the task (rather
+/// than letting it notice its closed channels) means a client being replaced
+/// can't report a late "disconnected" for its URL after the new one connects.
+impl Drop for ClientHandle {
+    fn drop(&mut self) {
+        self._task.abort();
+    }
+}
+
 impl ClientHandle {
     /// True if this handle talks to the server with the given stable URL key.
     pub fn matches_server(&self, server_key: &str) -> bool {
