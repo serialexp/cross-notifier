@@ -71,6 +71,13 @@ regex = "1"
 gtk = "0.18"
 glib = "0.18"
 
+# Native macOS menu titles: the tray's Servers submenu right-aligns each
+# server's state with a tab stop, which muda's plain-text titles can't.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSAttributedString", "NSDictionary", "NSRange", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSAttributedString", "NSColor", "NSFont", "NSMenu", "NSMenuItem", "NSParagraphStyle", "NSStringDrawing", "NSText"] }
+
 [dev-dependencies]
 tempfile = "3"
 http = "1"

@@ -153,14 +153,108 @@ fn notifications_label(count: usize) -> String {
     }
 }
 
-/// A server's item in the Servers submenu: its name and state.
-fn server_item_label(server: &TrayServer) -> String {
+/// A server's item in the Servers submenu: its name, or its URL when it
+/// has none, and its state word.
+fn server_item_parts(server: &TrayServer) -> (&str, &'static str) {
     let name = if server.label.is_empty() {
         server.url.as_str()
     } else {
         server.label.as_str()
     };
-    format!("{name} · {}", server.status.word())
+    (name, server.status.word())
+}
+
+/// The plain-text title of a server's item. Windows right-aligns whatever
+/// follows a tab (the convention for shortcut text). macOS replaces this
+/// with a formatted title ([`mac_titles`]). Linux panels receive the menu
+/// as plain text over D-Bus, so the state can only follow the name there.
+fn server_item_label(server: &TrayServer) -> String {
+    let (name, state) = server_item_parts(server);
+    if cfg!(windows) {
+        format!("{name}\t{state}")
+    } else {
+        format!("{name} · {state}")
+    }
+}
+
+/// Formatted titles for the Servers submenu on macOS: the state word in the
+/// secondary label colour, right-aligned on a tab stop shared by every row.
+#[cfg(target_os = "macos")]
+mod mac_titles {
+    use objc2::AnyThread;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::{
+        NSAttributedStringNSStringDrawing, NSColor, NSFont, NSFontAttributeName,
+        NSForegroundColorAttributeName, NSMenu, NSMutableParagraphStyle,
+        NSParagraphStyleAttributeName, NSTextAlignment, NSTextTab,
+    };
+    use objc2_foundation::{
+        NSArray, NSAttributedString, NSDictionary, NSMutableAttributedString, NSRange, NSString,
+    };
+    use tray_icon::menu::{ContextMenu, Submenu};
+
+    /// Space between the longest name and the longest state word.
+    const GAP: f64 = 24.0;
+
+    fn styled(text: &str, font: &NSFont) -> Retained<NSMutableAttributedString> {
+        let string = NSMutableAttributedString::from_nsstring(&NSString::from_str(text));
+        let range = NSRange::new(0, string.length());
+        let font: &AnyObject = font.as_ref();
+        // SAFETY: NSFontAttributeName takes an NSFont.
+        unsafe { string.addAttribute_value_range(NSFontAttributeName, font, range) };
+        string
+    }
+
+    fn width(string: &NSAttributedString) -> f64 {
+        string.size().width
+    }
+
+    /// Title the first `rows.len()` items of `submenu` with `rows`
+    /// (name, state). Must run on the main thread, as the menu does.
+    pub fn set(submenu: &Submenu, rows: &[(&str, &str)]) {
+        // SAFETY: muda returns the submenu's live NSMenu, owned by `submenu`.
+        let menu = unsafe { &*(submenu.ns_menu() as *const NSMenu) };
+        let font = NSFont::menuFontOfSize(0.0);
+        let names = rows.iter().map(|(name, _)| width(&styled(name, &font)));
+        let states = rows.iter().map(|(_, state)| width(&styled(state, &font)));
+        let stop = names.fold(0.0, f64::max) + GAP + states.fold(0.0, f64::max);
+
+        // SAFETY: an empty options dictionary is valid for any tab.
+        let tab = unsafe {
+            NSTextTab::initWithTextAlignment_location_options(
+                NSTextTab::alloc(),
+                NSTextAlignment::Right,
+                stop,
+                &NSDictionary::new(),
+            )
+        };
+        let paragraph = NSMutableParagraphStyle::new();
+        paragraph.setTabStops(Some(&NSArray::from_retained_slice(&[tab])));
+        let paragraph: &AnyObject = paragraph.as_ref();
+        let secondary = NSColor::secondaryLabelColor();
+        let secondary: &AnyObject = secondary.as_ref();
+
+        for (index, (name, state)) in rows.iter().enumerate() {
+            let Some(item) = menu.itemAtIndex(index as isize) else {
+                return;
+            };
+            let title = styled(&format!("{name}\t{state}"), &font);
+            let all = NSRange::new(0, title.length());
+            let state_len = NSString::from_str(state).length();
+            let state_range = NSRange::new(all.length - state_len, state_len);
+            // SAFETY: each value matches its attribute's expected class.
+            unsafe {
+                title.addAttribute_value_range(NSParagraphStyleAttributeName, paragraph, all);
+                title.addAttribute_value_range(
+                    NSForegroundColorAttributeName,
+                    secondary,
+                    state_range,
+                );
+            }
+            item.setAttributedTitle(Some(&title));
+        }
+    }
 }
 
 /// The "Next:" line for an event called `summary` starting at `start`, with
@@ -284,6 +378,8 @@ struct TrayMenu {
     dnd: Submenu,
     dnd_items: Vec<(DndChoice, CheckMenuItem)>,
     servers: Vec<IconMenuItem>,
+    /// The Servers submenu, absent when no servers are configured.
+    servers_menu: Option<Submenu>,
     next_reminder: Option<MenuItem>,
     autostart: Option<CheckMenuItem>,
 }
@@ -333,7 +429,7 @@ impl TrayMenu {
                 )
             })
             .collect();
-        if !servers.is_empty() {
+        let servers_menu = (!servers.is_empty()).then(|| {
             let submenu = Submenu::with_id(MENU_SERVERS, "Servers", true);
             for item in &servers {
                 submenu.append(item).expect("append menu item");
@@ -343,7 +439,8 @@ impl TrayMenu {
                 .append_items(&[&separator(), &reconnect_all])
                 .expect("append menu items");
             menu.append(&submenu).expect("append menu item");
-        }
+            submenu
+        });
 
         let next_reminder = model.next_reminder.as_ref().map(|_| {
             let item = MenuItem::with_id(MENU_NEXT, "", false, None);
@@ -379,6 +476,7 @@ impl TrayMenu {
             dnd,
             dnd_items,
             servers,
+            servers_menu,
             next_reminder,
             autostart,
         };
@@ -401,6 +499,11 @@ impl TrayMenu {
         for (item, server) in self.servers.iter().zip(&model.servers) {
             item.set_text(server_item_label(server));
             item.set_icon(Some(dot_icon(server.status)));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(submenu) = &self.servers_menu {
+            let rows: Vec<_> = model.servers.iter().map(server_item_parts).collect();
+            mac_titles::set(submenu, &rows);
         }
         if let (Some(item), Some(text)) = (&self.next_reminder, &model.next_reminder) {
             item.set_text(text);
@@ -719,19 +822,33 @@ mod tests {
     #[test]
     fn server_items_name_the_server_and_its_state() {
         assert_eq!(
-            server_item_label(&server("Work", ServerStatus::Connected)),
-            "Work · connected"
+            server_item_parts(&server("Work", ServerStatus::Connected)),
+            ("Work", "connected")
         );
         assert_eq!(
-            server_item_label(&server("Home NAS", ServerStatus::Down)),
-            "Home NAS · down"
+            server_item_parts(&server("Home NAS", ServerStatus::Down)),
+            ("Home NAS", "down")
         );
         let unnamed = TrayServer {
             label: String::new(),
             url: "ws://ops:9876/ws".to_string(),
             status: ServerStatus::Connecting,
         };
-        assert_eq!(server_item_label(&unnamed), "ws://ops:9876/ws · connecting");
+        assert_eq!(
+            server_item_parts(&unnamed),
+            ("ws://ops:9876/ws", "connecting")
+        );
+    }
+
+    #[test]
+    fn server_labels_tab_to_the_state_on_windows_only() {
+        let label = server_item_label(&server("Work", ServerStatus::Connected));
+        let expected = if cfg!(windows) {
+            "Work\tconnected"
+        } else {
+            "Work · connected"
+        };
+        assert_eq!(label, expected);
     }
 
     #[test]
