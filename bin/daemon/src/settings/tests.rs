@@ -15,10 +15,9 @@ use crate::config::{
 use crate::protocol::ServerCalendarInfo;
 use crate::server::ConnectionState;
 
-const PAGES: [&str; 6] = [
+const PAGES: [&str; 5] = [
     "general",
     "appearance",
-    "advanced",
     PAGE_SERVERS,
     PAGE_RULES,
     PAGE_CALENDAR,

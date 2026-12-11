@@ -241,7 +241,6 @@ impl Model {
             TrayIconStyle::Dark => "dark",
         };
         values.set(TRAY_ICON, tray.into());
-        values.set(DEBUG_METRICS, config.debug_font_metrics.into());
         values.set(RULES_ENABLED, config.rules.enabled.into());
 
         values.set(CAL_ON, config.calendar.is_some().into());
@@ -318,7 +317,6 @@ impl Model {
             "dark" => TrayIconStyle::Dark,
             _ => TrayIconStyle::Auto,
         };
-        config.debug_font_metrics = values.flag(DEBUG_METRICS);
         config.rules.enabled = values.flag(RULES_ENABLED);
         config.calendar = values.flag(CAL_ON).then(|| {
             let text = |key: &str| values.text(key).to_owned();

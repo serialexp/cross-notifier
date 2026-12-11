@@ -36,9 +36,6 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calendar: Option<CalendarConfig>,
 
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub debug_font_metrics: bool,
-
     /// Manual override for which tray icon variant to display. `Auto`
     /// (the default) defers to desktop color-scheme detection; `Light`
     /// and `Dark` force the matching variant for desktops where the
@@ -57,7 +54,6 @@ impl Default for Config {
             center_panel: CenterPanelConfig::default(),
             ongoing_renotify_minutes: DEFAULT_ONGOING_RENOTIFY_MINUTES,
             calendar: None,
-            debug_font_metrics: false,
             tray_icon_style: TrayIconStyle::default(),
         }
     }

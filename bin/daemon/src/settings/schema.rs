@@ -10,7 +10,6 @@ pub const CLIENT_NAME: &str = "client.name";
 pub const ONGOING_RENOTIFY: &str = "ongoing.renotify";
 pub const STARTUP_AUTO: &str = "startup.auto";
 pub const TRAY_ICON: &str = "tray.icon";
-pub const DEBUG_METRICS: &str = "debug.metrics";
 pub const RULES_ENABLED: &str = "rules.enabled";
 pub const CAL_ON: &str = "cal.on";
 pub const CAL_SOURCE: &str = "cal.source";
@@ -90,14 +89,6 @@ const APPEARANCE: &[SettingsSection] = &[SettingsSection::new(
     ],
 )];
 
-const ADVANCED: &[SettingsSection] = &[SettingsSection::new(
-    "Debug",
-    &[
-        Setting::toggle(DEBUG_METRICS, "Font metrics overlay", false)
-            .describe("Draws glyph boxes and baselines over every text block."),
-    ],
-)];
-
 const RULES: &[SettingsSection] = &[SettingsSection::new(
     "",
     &[Setting::toggle(RULES_ENABLED, "Apply rules", true)
@@ -158,7 +149,6 @@ pub const SCHEMA: SettingsSchema = SettingsSchema::new(&[
         &[
             SettingsPage::new("general", "General", GENERAL).glyph("gear-six"),
             SettingsPage::new("appearance", "Appearance", APPEARANCE).glyph("paint-brush"),
-            SettingsPage::new("advanced", "Advanced", ADVANCED).glyph("wrench"),
         ],
     ),
     SettingsTab::new(
