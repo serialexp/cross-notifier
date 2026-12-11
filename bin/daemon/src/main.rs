@@ -1050,6 +1050,7 @@ impl App {
             ui.register_image(&format!("popup-{notification_id}"), &image);
         }
         if let Some(notification) = self.queue.get_mut(notification_id) {
+            notification.icon_backing = icon::backing(&image);
             notification.icon = Some(image);
         }
     }

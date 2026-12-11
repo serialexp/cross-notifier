@@ -103,6 +103,8 @@ pub struct Notification {
     /// Decoded icon image. Present iff the notification has an icon; also the
     /// signal that an atlas image is registered under key `popup-{id}`.
     pub icon: Option<image::RgbaImage>,
+    /// Whether the icon sits on a light plate, decided when it loaded.
+    pub icon_backing: crate::icon::IconBacking,
 
     pub created_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
@@ -177,6 +179,7 @@ impl Notification {
             server_label,
             payload,
             icon: None,
+            icon_backing: crate::icon::IconBacking::Bare,
             created_at: now,
             expires_at,
             expanded: false,

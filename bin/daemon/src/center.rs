@@ -4,7 +4,7 @@
 // `Center.dc.html`: a dark sheet with a raised header (title, count,
 // Clear All, close), a sunken scrolling body of cards, and an empty state.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -19,6 +19,7 @@ use wgpu_gameui::{
 
 use crate::card::{self, ArrivalList, ArrivalRow, CardAction, CardKind, CardPaint, CardView};
 use crate::gpu::WindowSurface;
+use crate::icon::IconBacking;
 use crate::notification::ActionState;
 use crate::repeats::{self, Group, RepeatKey};
 use crate::store::{SharedStore, StoredNotification};
@@ -315,8 +316,9 @@ struct CenterFrameState {
     hovered_body_click: Option<CenterClick>,
     /// Groups listing their arrivals.
     expanded_groups: HashSet<RepeatKey>,
-    expand_states: std::collections::HashMap<i64, f32>,
-    icon_ids: HashSet<i64>,
+    expand_states: HashMap<i64, f32>,
+    /// Stored notifications whose icon is registered, and how it is backed.
+    icons: HashMap<i64, IconBacking>,
 }
 
 impl CenterFrameState {
@@ -340,8 +342,8 @@ impl CenterFrameState {
             hovered_arrival: None,
             hovered_body_click: None,
             expanded_groups: HashSet::new(),
-            expand_states: std::collections::HashMap::new(),
-            icon_ids: HashSet::new(),
+            expand_states: HashMap::new(),
+            icons: HashMap::new(),
         }
     }
 
@@ -581,9 +583,10 @@ impl CenterFrameState {
             via_server,
             severity: card::severity(&notif.payload.status),
             icon_key: self
-                .icon_ids
-                .contains(&notif.id)
+                .icons
+                .contains_key(&notif.id)
                 .then(|| icon_key(notif.id)),
+            icon_backing: self.icons.get(&notif.id).copied().unwrap_or_default(),
             actions: if notif.timed_out && !notif.payload.actions.is_empty() {
                 // The response window closed: the actions can no longer be
                 // taken, so one disabled pill says why they are gone.
@@ -714,14 +717,16 @@ impl CenterState {
     pub fn ensure_icons(&mut self, store: &SharedStore, host: &mut UiHost) {
         let store = store.read().unwrap();
         for notif in store.list() {
-            if self.frame.icon_ids.contains(&notif.id) {
+            if self.frame.icons.contains_key(&notif.id) {
                 continue;
             }
             if !notif.payload.icon_data.is_empty()
                 && let Ok(img) = crate::icon::load_from_base64_pub(&notif.payload.icon_data)
             {
                 host.register_image(&icon_key(notif.id), &img);
-                self.frame.icon_ids.insert(notif.id);
+                self.frame
+                    .icons
+                    .insert(notif.id, crate::icon::backing(&img));
             }
         }
     }
@@ -732,14 +737,14 @@ impl CenterState {
         let ids: HashSet<i64> = store.list().iter().map(|n| n.id).collect();
         let stale: Vec<i64> = self
             .frame
-            .icon_ids
-            .iter()
+            .icons
+            .keys()
             .filter(|id| !ids.contains(id))
             .copied()
             .collect();
         for id in stale {
             host.unregister_image(&icon_key(id));
-            self.frame.icon_ids.remove(&id);
+            self.frame.icons.remove(&id);
         }
         self.frame.expand_states.retain(|id, _| ids.contains(id));
     }

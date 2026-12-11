@@ -17,6 +17,7 @@ use wgpu_gameui::{
     TextBlock, TextSize, Theme, Tone, Weight, WrapMode,
 };
 
+use crate::icon::IconBacking;
 use crate::notification::{ActionState, Notification, Resolution};
 use crate::server::{LOCAL_SERVER_KEY, LOCAL_SERVER_LABEL};
 
@@ -40,6 +41,9 @@ const STATUS_BAR_W: f32 = 3.0;
 const TOAST_MIN_H: f32 = 120.0;
 /// Side of the icon slot.
 pub const ICON_SIZE: f32 = 32.0;
+/// Padding inside an icon plate: 4 px top and bottom, 3 px at the sides.
+const PLATE_PAD_Y: f32 = 4.0;
+const PLATE_PAD_X: f32 = 3.0;
 /// Space between the icon and the text column.
 const ICON_GAP: f32 = 10.0;
 /// Space between the title, body, metadata and action rows.
@@ -231,6 +235,8 @@ pub struct CardView<'a> {
     pub severity: Severity,
     /// Atlas key of the card's icon (registered in `UiHost`), if any.
     pub icon_key: Option<String>,
+    /// Whether the icon sits on a light plate (see [`crate::icon::backing`]).
+    pub icon_backing: IconBacking,
     pub actions: Vec<CardAction<'a>>,
     /// An ongoing notification: the title carries an "ongoing" badge.
     pub ongoing: bool,
@@ -288,6 +294,7 @@ impl<'a> CardView<'a> {
                 .icon
                 .is_some()
                 .then(|| format!("popup-{}", notification.id)),
+            icon_backing: notification.icon_backing,
             actions,
             ongoing: false,
             repeats: notification.repeat_count(),
@@ -1009,6 +1016,48 @@ fn draw_arrivals(
     );
 }
 
+/// Draw an icon in its slot: bare, or on the light plate (a raised tile with
+/// a 1 px dark edge, the logo fitted whole inside 4 px / 3 px of padding).
+fn draw_icon(list: &mut DrawList, key: &str, backing: IconBacking, slot: Rect) {
+    match backing {
+        IconBacking::Bare => list.icon(key, slot.x, slot.y, slot.width, slot.height),
+        IconBacking::Plate => {
+            let surface = QuadStyle {
+                background: Background::LinearGradient {
+                    start: hex(0xeef1f4),
+                    end: hex(0xd3d9de),
+                    axis: GradientAxis::Vertical,
+                },
+                border_widths: EdgeWidths::uniform(BORDER),
+                border_color: black(0.6),
+                corner_radii: CornerRadii::uniform(RADIUS),
+            };
+            let shadows = [
+                shadow(0.0, 1.0, 0.0, white(0.9), true),
+                shadow(0.0, -1.0, 0.0, black(0.12), true),
+            ];
+            paint_surface(list, slot, surface, &shadows, |list| {
+                let inner = plate_image_rect(slot);
+                list.icon(key, inner.x, inner.y, inner.width, inner.height);
+            });
+        }
+    }
+}
+
+/// Where the logo goes on a plate in `slot`: the square image fitted whole
+/// (contain) in the padding box, centred.
+fn plate_image_rect(slot: Rect) -> Rect {
+    let w = slot.width - (BORDER + PLATE_PAD_X) * 2.0;
+    let h = slot.height - (BORDER + PLATE_PAD_Y) * 2.0;
+    let side = w.min(h);
+    Rect::new(
+        slot.x + (slot.width - side) * 0.5,
+        slot.y + (slot.height - side) * 0.5,
+        side,
+        side,
+    )
+}
+
 /// Draw the repeat chip after a title `title_w` wide, centred in the title
 /// row at `y`.
 fn draw_chip(
@@ -1092,7 +1141,8 @@ pub fn draw_card(list: &mut DrawList, theme: &Theme, view: &CardView, paint: Car
 
             let top = rect.y + BORDER + pad_t;
             if let Some(key) = &view.icon_key {
-                list.icon(key, layout.content_x, top, ICON_SIZE, ICON_SIZE);
+                let slot = Rect::new(layout.content_x, top, ICON_SIZE, ICON_SIZE);
+                draw_icon(list, key, view.icon_backing, slot);
             }
 
             let mut y = top;
@@ -1795,6 +1845,69 @@ mod tests {
         assert_eq!(resolved_text(&no_label), "\u{2713} Resolved by laptop");
     }
 
+    /// Bounds of an icon draw: its left, top, width and height.
+    fn icon_bounds(draw: &wgpu_gameui::IconDraw) -> (f32, f32, f32, f32) {
+        let [tl, _, br, _] = draw.corners;
+        (tl[0], tl[1], br[0] - tl[0], br[1] - tl[1])
+    }
+
+    fn drawn_icon(backing: IconBacking) -> ((f32, f32, f32, f32), Rect) {
+        let theme = Theme::forge();
+        let mut n = notification(1, "Body", &[]);
+        n.icon = Some(image::RgbaImage::new(48, 48));
+        n.icon_backing = backing;
+        let view = CardView::popup(&n);
+        let mut list = DrawList::with_font_system(shared_font_system());
+        let rect = popup_front_rect(&mut list, &theme, &view, 0, 0.0);
+        draw_card(
+            &mut list,
+            &theme,
+            &view,
+            CardPaint {
+                rect,
+                expand_t: 0.0,
+                hovered: false,
+                controls: None,
+                behind: false,
+            },
+        );
+        assert_eq!(list.icons.len(), 1);
+        let [pad_t, _, _, pad_l] = CardKind::Toast.padding();
+        let slot = Rect::new(
+            rect.x + BORDER + pad_l,
+            rect.y + BORDER + pad_t,
+            ICON_SIZE,
+            ICON_SIZE,
+        );
+        (icon_bounds(&list.icons[0]), slot)
+    }
+
+    #[test]
+    fn a_bare_icon_fills_its_slot() {
+        let (bounds, slot) = drawn_icon(IconBacking::Bare);
+        assert_eq!(bounds, (slot.x, slot.y, slot.width, slot.height));
+    }
+
+    #[test]
+    fn a_plated_logo_is_fitted_whole_inside_the_plate_padding() {
+        let (bounds, slot) = drawn_icon(IconBacking::Plate);
+        // 32 px slot, 1 px edge, 4 px / 3 px padding: a 24 × 22 box, so the
+        // square logo is 22 px, centred.
+        assert_eq!(bounds, (slot.x + 5.0, slot.y + 5.0, 22.0, 22.0));
+    }
+
+    #[test]
+    fn a_plated_icon_card_is_layout_clean() {
+        let mut n = notification(
+            1,
+            "5xx rate above 2% for 5 minutes on api-prod.",
+            &["Open Console"],
+        );
+        n.icon = Some(image::RgbaImage::new(48, 48));
+        n.icon_backing = IconBacking::Plate;
+        validate(&[n], 0.0);
+    }
+
     #[test]
     fn only_cards_with_nothing_to_act_on_dismiss_on_a_body_click() {
         let plain = notification(1, "Body", &[]);
@@ -2030,5 +2143,56 @@ mod tests {
         wgpu_gameui::write_png(output.join("resolved.png"), &pixels, size)
             .expect("write resolved popup screenshot");
         println!("wrote {}", output.join("resolved.png").display());
+
+        // A dark logo (dark wordmark, orange smile) bare and on its plate
+        // (the design's two "icon · logo" toasts).
+        let mut logo = image::RgbaImage::new(48, 48);
+        for (x, y, px) in logo.enumerate_pixels_mut() {
+            if (12..28).contains(&y) && (4..44).contains(&x) {
+                *px = image::Rgba([0x23, 0x2f, 0x3e, 255]);
+            } else if (32..37).contains(&y) && (8..40).contains(&x) {
+                *px = image::Rgba([0xff, 0x99, 0x00, 255]);
+            }
+        }
+        assert_eq!(crate::icon::backing(&logo), IconBacking::Plate);
+        for (name, backing) in [
+            ("logo-bare", IconBacking::Bare),
+            ("logo-plate", IconBacking::Plate),
+        ] {
+            let mut n = notification(
+                1,
+                "5xx rate above 2% for 5 minutes on api-prod (ap-northeast-1).",
+                &["Open Console"],
+            );
+            n.payload.title = "CloudWatch alarm: api-5xx-rate".to_string();
+            n.payload.status = "error".to_string();
+            n.icon = Some(logo.clone());
+            n.icon_backing = backing;
+            gpu.renderer()
+                .load_image_rgba8(
+                    "popup-1",
+                    48,
+                    48,
+                    logo.as_raw(),
+                    wgpu_gameui::Placement::Own,
+                )
+                .expect("load logo");
+            let cards = [n];
+            let height = build_popup_frame(
+                &mut layers,
+                &theme,
+                &cards,
+                0,
+                false,
+                0.0,
+                1.0,
+                (-1.0, -1.0),
+            );
+            let size = (FRAME_W as u32, height.ceil() as u32);
+            let pixels = gpu.capture_layers(&layers, size, wgpu_gameui::Srgb::TRANSPARENT);
+            let path = output.join(format!("{name}.png"));
+            wgpu_gameui::write_png(&path, &pixels, size).expect("write logo screenshot");
+            println!("wrote {}", path.display());
+        }
     }
 }
