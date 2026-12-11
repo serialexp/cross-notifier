@@ -55,6 +55,10 @@ stress count="10":
 stress-remote count="10":
     ./test-notify.sh {{count}}
 
+# Show what the next release would be (just-release dry run, changes nothing)
+release-preview:
+    npx just-release
+
 # Clean build artifacts
 clean:
     rm -rf target

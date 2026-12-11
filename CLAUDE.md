@@ -158,6 +158,24 @@ can't tell, so the user picks manually. The Linux GTK idle handler
 re-evaluates the variant every ~1.5s while in `Auto` mode, so a desktop
 theme switch propagates without a daemon restart.
 
+## Releasing
+
+Releases are cut by [just-release](https://github.com/serialexp/just-release),
+never by bumping the version or tagging by hand. The repo lives on Gothab
+(`origin`), which mirrors to GitHub.
+
+1. Every push to `main` runs `.github/workflows/release.yml`, which opens or
+   updates a `release/YYYY-MM-DD` PR holding a `release: X.Y.Z` commit: the
+   bump worked out from conventional commits (feat → minor, fix/perf → patch),
+   the new version in `Cargo.toml`, and per-crate `CHANGELOG.md` files.
+2. Merging that PR runs `.github/workflows/publish.yml`: tests, every platform
+   build, then just-release creates the GitHub release and `vX.Y.Z` tag with
+   the build artifacts attached, then the Docker image is pushed. If the merge
+   didn't start it, run Publish by hand with the release commit's SHA.
+
+`just release-preview` shows the next version locally without changing
+anything.
+
 ## Git Commits
 
 Follow the [Conventional Commits](https://www.conventionalcommits.org/) specification:

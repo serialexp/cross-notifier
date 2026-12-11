@@ -1,0 +1,456 @@
+name: Publish
+
+# Runs only when a release PR from release.yml lands on main. Builds every
+# platform, then just-release cuts the GitHub release + vX.Y.Z tag and attaches
+# every artifact this run uploaded. The Docker image goes out once the release
+# exists.
+#
+# Everything happens in this one run on purpose: a tag a workflow pushes with
+# its own token does not start other workflows, so nothing can hang off the tag.
+#
+# Run it by hand with the release commit's SHA when the push didn't start it:
+# Gothab leaves `head_commit` empty when the pushed commit was already on
+# another branch (main fast-forwarded to the release branch), so the guard
+# below can't see the release commit.
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'The `release: X.Y.Z` commit to publish (a SHA).'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    # The mirror image of release.yml's guard: run *only* for the release commit.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.event.head_commit.message, 'release:') ||
+      (startsWith(github.event.head_commit.message, 'Merge') && contains(github.event.head_commit.message, 'release/'))
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      # The input goes through env, never into the script text.
+      - name: Check out the requested release commit
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          REF: ${{ github.event.inputs.ref }}
+        run: |
+          git cat-file -e "$REF^{commit}" 2>/dev/null || git fetch origin "$REF"
+          git checkout --detach "$REF"
+          git log -1 --oneline
+
+      # just-release publishes only when HEAD is a release commit (or the merge
+      # of one); on anything else it would open a release PR instead. Refuse a
+      # hand run on one.
+      - name: HEAD is a release commit
+        run: |
+          grep -Eq '^(release: [0-9]+\.[0-9]+\.[0-9]+|Merge .*release/)' <<< "$(git log -1 --format=%s)"
+
+      # The version just-release wrote into [workspace.package]; it tags the
+      # release v<version>, so the asset names use the same.
+      - name: Resolve the commit and version
+        id: resolve
+        run: |
+          VERSION=$(awk '/^\[workspace\.package\]/ {s=1; next} /^\[/ {s=0} s && /^version *=/ {gsub(/.*= *"|".*/, ""); print; exit}' Cargo.toml)
+          if [ -z "$VERSION" ]; then
+            echo "No version in [workspace.package]" >&2
+            exit 1
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "version=v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Publishing v${VERSION} from $(git rev-parse --short HEAD)"
+
+  test:
+    needs: guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.guard.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Check out the release commit
+        shell: bash
+        env:
+          SHA: ${{ needs.guard.outputs.sha }}
+        run: git checkout --detach "$SHA"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev \
+            libgtk-3-dev \
+            libx11-dev \
+            libxdo-dev \
+            libxkbcommon-dev
+
+      - name: Test
+        run: cargo test --workspace
+
+  build-linux:
+    needs: guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.guard.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Check out the release commit
+        shell: bash
+        env:
+          SHA: ${{ needs.guard.outputs.sha }}
+        run: git checkout --detach "$SHA"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev \
+            libgtk-3-dev \
+            libx11-dev \
+            libxdo-dev \
+            libxkbcommon-dev
+
+      - name: Build
+        run: cargo build --release -p cross-notifier-daemon
+
+      - name: Package
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          mkdir -p dist
+          cp target/release/cross-notifier .
+          tar -czvf "dist/cross-notifier-${VERSION}-linux-amd64.tar.gz" \
+            cross-notifier \
+            README.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-amd64
+          path: dist/*.tar.gz
+
+  # Built on the oldest supported runner so the binary links against an older
+  # glibc.
+  build-linux-compat:
+    needs: guard
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.guard.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Check out the release commit
+        shell: bash
+        env:
+          SHA: ${{ needs.guard.outputs.sha }}
+        run: git checkout --detach "$SHA"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev \
+            libgtk-3-dev \
+            libx11-dev \
+            libxdo-dev \
+            libxkbcommon-dev
+
+      - name: Build
+        run: cargo build --release -p cross-notifier-daemon
+
+      - name: Package
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          mkdir -p dist
+          cp target/release/cross-notifier .
+          tar -czvf "dist/cross-notifier-${VERSION}-linux-amd64-compat.tar.gz" \
+            cross-notifier \
+            README.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-amd64-compat
+          path: dist/*.tar.gz
+
+  build-macos:
+    needs: guard
+    runs-on: macos-latest
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            target: x86_64-apple-darwin
+          - arch: arm64
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.guard.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Check out the release commit
+        shell: bash
+        env:
+          SHA: ${{ needs.guard.outputs.sha }}
+        run: git checkout --detach "$SHA"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: cargo build --release -p cross-notifier-daemon --target ${{ matrix.target }}
+
+      - name: Create app bundle
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          APP_NAME="CrossNotifier"
+          APP_DIR="${APP_NAME}.app"
+
+          mkdir -p "${APP_DIR}/Contents/MacOS"
+          mkdir -p "${APP_DIR}/Contents/Resources"
+
+          cp target/${{ matrix.target }}/release/cross-notifier "${APP_DIR}/Contents/MacOS/"
+          cp Icon.icns "${APP_DIR}/Contents/Resources/"
+
+          cat > "${APP_DIR}/Contents/Info.plist" << EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleExecutable</key>
+              <string>cross-notifier</string>
+              <key>CFBundleIconFile</key>
+              <string>Icon</string>
+              <key>CFBundleIdentifier</key>
+              <string>com.crossnotifier.app</string>
+              <key>CFBundleName</key>
+              <string>${APP_NAME}</string>
+              <key>CFBundleDisplayName</key>
+              <string>${APP_NAME}</string>
+              <key>CFBundleVersion</key>
+              <string>${VERSION#v}</string>
+              <key>CFBundleShortVersionString</key>
+              <string>${VERSION#v}</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>CFBundleSignature</key>
+              <string>????</string>
+              <key>LSMinimumSystemVersion</key>
+              <string>11.0</string>
+              <key>NSHighResolutionCapable</key>
+              <true/>
+              <key>LSUIElement</key>
+              <false/>
+          </dict>
+          </plist>
+          EOF
+
+      - name: Create DMG
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          APP_NAME="CrossNotifier"
+          DMG_NAME="CrossNotifier-${VERSION}-macos-${{ matrix.arch }}.dmg"
+
+          mkdir -p dmg-temp
+          cp -R "${APP_NAME}.app" dmg-temp/
+          ln -s /Applications dmg-temp/Applications
+
+          mkdir -p dist
+          hdiutil create -volname "${APP_NAME}" -srcfolder dmg-temp -ov -format UDZO "dist/${DMG_NAME}"
+          rm -rf dmg-temp
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/*.dmg
+
+  build-windows:
+    needs: guard
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.guard.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Check out the release commit
+        shell: bash
+        env:
+          SHA: ${{ needs.guard.outputs.sha }}
+        run: git checkout --detach "$SHA"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        run: cargo build --release -p cross-notifier-daemon
+
+      - name: Package
+        shell: bash
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          mkdir -p dist
+          cp target/release/cross-notifier.exe .
+          7z a -tzip "dist/cross-notifier-${VERSION}-windows-amd64.zip" \
+            cross-notifier.exe \
+            README.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-amd64
+          path: dist/*.zip
+
+  build-server:
+    needs: guard
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            target: x86_64-unknown-linux-gnu
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.guard.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Check out the release commit
+        shell: bash
+        env:
+          SHA: ${{ needs.guard.outputs.sha }}
+        run: git checkout --detach "$SHA"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross-compilation toolchain
+        if: matrix.arch == 'arm64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Build server
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --target ${{ matrix.target }} -p cross-notifier-server
+
+      - name: Package
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/cross-notifier-server server
+          tar -czvf "dist/cross-notifier-server-${VERSION}-linux-${{ matrix.arch }}.tar.gz" \
+            server \
+            README.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-linux-${{ matrix.arch }}
+          path: dist/*.tar.gz
+
+  # just-release creates the GitHub release + vX.Y.Z tag and attaches every
+  # artifact uploaded in this run. Nothing is published to crates.io: without
+  # CARGO_REGISTRY_TOKEN it skips that step.
+  publish:
+    needs: [guard, test, build-linux, build-linux-compat, build-macos, build-windows, build-server]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read # to read this run's artifacts
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.guard.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Check out the release commit
+        shell: bash
+        env:
+          SHA: ${{ needs.guard.outputs.sha }}
+        run: git checkout --detach "$SHA"
+
+      - uses: actions/setup-node@v5
+        with:
+          # A version number, not `lts/*`: resolving that alias asks github.com's
+          # API with this forge's token, which it rejects ("Bad credentials").
+          node-version: '24'
+
+      - name: Create the GitHub release
+        run: npx just-release
+        env:
+          CI: 1
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # After the release, so a failed build or release never leaves a `latest`
+  # image pointing at a version that was not released.
+  docker:
+    needs: [guard, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.guard.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Check out the release commit
+        shell: bash
+        env:
+          SHA: ${{ needs.guard.outputs.sha }}
+        run: git checkout --detach "$SHA"
+
+      - uses: depot/setup-action@v1
+
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: depot/build-push-action@v1
+        with:
+          project: ${{ secrets.DEPOT_PROJECT_ID }}
+          # The checked-out release commit, not the action's default Git
+          # context (the commit that started the run, which a hand run is not).
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            aeolun/cross-notifier-server:latest
+            aeolun/cross-notifier-server:${{ needs.guard.outputs.version }}
+          provenance: true
+          sbom: true

@@ -1,354 +1,67 @@
-name: Build and Release
+name: Release
+
+# Opens (and keeps updating) a release PR whenever conventional commits land on
+# main. just-release reads the history since the last release, computes the bump
+# — feat: minor, fix:/perf: patch, `!`/BREAKING CHANGE: major (minor while on
+# 0.x), chore:/docs:/test: nothing — writes the changelogs, rewrites the version
+# in Cargo.toml, and pushes a `release/YYYY-MM-DD` branch with a `release: X.Y.Z`
+# commit.
+#
+# Merging that PR is what triggers publish.yml.
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches:
+      - main
   workflow_dispatch:
     inputs:
-      version:
-        description: 'Version tag (e.g., v1.0.0)'
+      prerelease:
+        description: 'Start a prerelease cycle with this tag (alpha, beta, rc). Blank for a normal release.'
         required: false
-        default: 'v0.0.0-dev'
+        default: ''
+
+permissions:
+  contents: write
+  pull-requests: write
 
 jobs:
-  build-linux:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libasound2-dev \
-            libgtk-3-dev \
-            libx11-dev \
-            libxdo-dev \
-            libxkbcommon-dev
-
-      - name: Get version
-        id: version
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "version=${{ github.event.inputs.version }}" >> $GITHUB_OUTPUT
-          else
-            echo "version=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Build
-        run: cargo build --release -p cross-notifier-daemon
-
-      - name: Package
-        run: |
-          VERSION=${{ steps.version.outputs.version }}
-          mkdir -p dist
-          cp target/release/cross-notifier .
-          tar -czvf dist/cross-notifier-${VERSION}-linux-amd64.tar.gz \
-            cross-notifier \
-            README.md
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: linux-amd64
-          path: dist/*.tar.gz
-
-  build-linux-compat:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libasound2-dev \
-            libgtk-3-dev \
-            libx11-dev \
-            libxdo-dev \
-            libxkbcommon-dev
-
-      - name: Get version
-        id: version
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "version=${{ github.event.inputs.version }}" >> $GITHUB_OUTPUT
-          else
-            echo "version=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Build
-        run: cargo build --release -p cross-notifier-daemon
-
-      - name: Package
-        run: |
-          VERSION=${{ steps.version.outputs.version }}
-          mkdir -p dist
-          cp target/release/cross-notifier .
-          tar -czvf dist/cross-notifier-${VERSION}-linux-amd64-compat.tar.gz \
-            cross-notifier \
-            README.md
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: linux-amd64-compat
-          path: dist/*.tar.gz
-
-  build-macos:
-    runs-on: macos-latest
-    strategy:
-      matrix:
-        include:
-          - arch: amd64
-            target: x86_64-apple-darwin
-          - arch: arm64
-            target: aarch64-apple-darwin
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Get version
-        id: version
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "version=${{ github.event.inputs.version }}" >> $GITHUB_OUTPUT
-          else
-            echo "version=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Build
-        env:
-          MACOSX_DEPLOYMENT_TARGET: '11.0'
-        run: cargo build --release -p cross-notifier-daemon --target ${{ matrix.target }}
-
-
-      - name: Create app bundle
-        run: |
-          VERSION=${{ steps.version.outputs.version }}
-          APP_NAME="CrossNotifier"
-          APP_DIR="${APP_NAME}.app"
-
-          mkdir -p "${APP_DIR}/Contents/MacOS"
-          mkdir -p "${APP_DIR}/Contents/Resources"
-
-          cp target/${{ matrix.target }}/release/cross-notifier "${APP_DIR}/Contents/MacOS/"
-
-          if [ -f "Icon.icns" ]; then
-            cp Icon.icns "${APP_DIR}/Contents/Resources/"
-          fi
-
-          cat > "${APP_DIR}/Contents/Info.plist" << EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-              <key>CFBundleExecutable</key>
-              <string>cross-notifier</string>
-              <key>CFBundleIconFile</key>
-              <string>Icon</string>
-              <key>CFBundleIdentifier</key>
-              <string>com.crossnotifier.app</string>
-              <key>CFBundleName</key>
-              <string>${APP_NAME}</string>
-              <key>CFBundleDisplayName</key>
-              <string>${APP_NAME}</string>
-              <key>CFBundleVersion</key>
-              <string>${VERSION#v}</string>
-              <key>CFBundleShortVersionString</key>
-              <string>${VERSION#v}</string>
-              <key>CFBundlePackageType</key>
-              <string>APPL</string>
-              <key>CFBundleSignature</key>
-              <string>????</string>
-              <key>LSMinimumSystemVersion</key>
-              <string>11.0</string>
-              <key>NSHighResolutionCapable</key>
-              <true/>
-              <key>LSUIElement</key>
-              <false/>
-          </dict>
-          </plist>
-          EOF
-
-      - name: Create DMG
-        run: |
-          VERSION=${{ steps.version.outputs.version }}
-          ARCH=${{ matrix.arch }}
-          APP_NAME="CrossNotifier"
-          DMG_NAME="CrossNotifier-${VERSION}-macos-${ARCH}.dmg"
-
-          mkdir -p dmg-temp
-          cp -R "${APP_NAME}.app" dmg-temp/
-          ln -s /Applications dmg-temp/Applications
-
-          mkdir -p dist
-          hdiutil create -volname "${APP_NAME}" -srcfolder dmg-temp -ov -format UDZO "dist/${DMG_NAME}"
-          rm -rf dmg-temp
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-${{ matrix.arch }}
-          path: dist/*.dmg
-
-  build-windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Get version
-        id: version
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "version=${{ github.event.inputs.version }}" >> $GITHUB_OUTPUT
-          else
-            echo "version=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Build
-        run: cargo build --release -p cross-notifier-daemon
-
-      - name: Package
-        shell: bash
-        run: |
-          VERSION=${{ steps.version.outputs.version }}
-          mkdir -p dist
-          cp target/release/cross-notifier.exe .
-          7z a -tzip "dist/cross-notifier-${VERSION}-windows-amd64.zip" \
-            cross-notifier.exe \
-            README.md
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-amd64
-          path: dist/*.zip
-
-  build-server:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        include:
-          - arch: amd64
-            target: x86_64-unknown-linux-gnu
-          - arch: arm64
-            target: aarch64-unknown-linux-gnu
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Install cross-compilation toolchain
-        if: matrix.arch == 'arm64'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-
-      - name: Get version
-        id: version
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "version=${{ github.event.inputs.version }}" >> $GITHUB_OUTPUT
-          else
-            echo "version=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Build server
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: |
-          cargo build --release --target ${{ matrix.target }} -p cross-notifier-server
-
-      - name: Package
-        run: |
-          VERSION=${{ steps.version.outputs.version }}
-          mkdir -p dist
-          cp target/${{ matrix.target }}/release/cross-notifier-server server
-          tar -czvf dist/cross-notifier-server-${VERSION}-linux-${{ matrix.arch }}.tar.gz \
-            server \
-            README.md
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: server-linux-${{ matrix.arch }}
-          path: dist/*.tar.gz
-
-  build-docker:
-    runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/')
-    permissions:
-      id-token: write
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Get version
-        id: version
-        run: |
-          echo "version=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-
-      - name: Set up Depot CLI
-        uses: depot/setup-action@v1
-
-      - name: Login to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Build and push Docker image
-        uses: depot/build-push-action@v1
-        with:
-          project: ${{ secrets.DEPOT_PROJECT_ID }}
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            aeolun/cross-notifier-server:latest
-            aeolun/cross-notifier-server:${{ steps.version.outputs.version }}
-          provenance: true
-          sbom: true
-
   release:
-    needs: [build-linux, build-linux-compat, build-macos, build-windows, build-server, build-docker]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/')
-    permissions:
-      contents: write
+    # Skip the release commit itself, otherwise merging the release PR would
+    # immediately open another one. Covers both squash merges (`release: X.Y.Z`)
+    # and regular merges (`Merge ... release/...`).
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (!startsWith(github.event.head_commit.message, 'release:') &&
+       !(startsWith(github.event.head_commit.message, 'Merge') && contains(github.event.head_commit.message, 'release/')))
     steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
         with:
-          path: artifacts
+          # Full history — just-release resolves the current version from the
+          # last `release:` commit or the newest vX.Y.Z tag.
+          fetch-depth: 0
 
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/setup-node@v5
         with:
-          files: |
-            artifacts/linux-amd64/*
-            artifacts/linux-amd64-compat/*
-            artifacts/macos-amd64/*
-            artifacts/macos-arm64/*
-            artifacts/windows-amd64/*
-            artifacts/server-linux-amd64/*
-            artifacts/server-linux-arm64/*
-          generate_release_notes: true
+          # A version number, not `lts/*`: resolving that alias asks github.com's
+          # API with this forge's token, which it rejects ("Bad credentials").
+          node-version: '24'
+
+      # On a release commit just-release switches to publishing, which is
+      # publish.yml's job. The `if` above can't always see it: Gothab leaves
+      # `head_commit` empty when the pushed commit was already on another
+      # branch.
+      - name: Skip a release commit
+        id: head
+        run: |
+          if grep -Eq '^(release: [0-9]+\.[0-9]+\.[0-9]+|Merge .*release/)' <<< "$(git log -1 --format=%s)"; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create or update the release PR
+        if: steps.head.outputs.release != 'true'
+        run: npx just-release
+        env:
+          CI: 1
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JUST_RELEASE_PRERELEASE: ${{ github.event.inputs.prerelease }}
