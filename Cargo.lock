@@ -6415,8 +6415,8 @@ dependencies = [
 
 [[package]]
 name = "wgpu-gameui"
-version = "0.7.1"
-source = "git+https://gothab.io/serialexp/wgpu-gameui.git?tag=v0.7.1#1f4354a6fd96717110b7b1d3586b12fa2f556a11"
+version = "0.8.1"
+source = "git+https://gothab.io/serialexp/wgpu-gameui.git?tag=v0.8.1#45cc518717397d1a711c0821bfb84e0298c62552"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -6426,6 +6426,9 @@ dependencies = [
  "image",
  "log",
  "nalgebra",
+ "objc2 0.6.3",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "pollster 0.3.0",
  "resvg",
  "rustc-hash 2.1.1",
@@ -6433,6 +6436,7 @@ dependencies = [
  "ttf-parser",
  "unicode-segmentation",
  "wgpu",
+ "winit",
 ]
 
 [[package]]
