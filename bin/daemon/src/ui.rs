@@ -191,6 +191,9 @@ fn present(
         });
     }
 
+    // Each present is one submission, so one gameui frame: resetting the
+    // per-frame GPU arenas here keeps them from growing without bound.
+    host.renderer.begin_frame();
     let stats = match frame {
         Frame::List(list) => host.renderer.render(
             &gpu.device,
