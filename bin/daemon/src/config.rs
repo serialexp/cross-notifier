@@ -204,11 +204,22 @@ pub struct Server {
     pub label: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RulesConfig {
     pub enabled: bool,
-    #[serde(default)]
     pub rules: Vec<NotificationRule>,
+}
+
+/// Rules apply once there are any: the switch is there to set them all
+/// aside at once, not a step to finding them work.
+impl Default for RulesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            rules: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -304,6 +315,16 @@ mod tests {
             config.ongoing_renotify_minutes,
             DEFAULT_ONGOING_RENOTIFY_MINUTES
         );
+    }
+
+    #[test]
+    fn rules_apply_unless_turned_off() {
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert!(config.rules.enabled);
+        let config: Config = serde_json::from_str(r#"{"rules": {"rules": []}}"#).unwrap();
+        assert!(config.rules.enabled);
+        let config: Config = serde_json::from_str(r#"{"rules": {"enabled": false}}"#).unwrap();
+        assert!(!config.rules.enabled);
     }
 
     #[test]

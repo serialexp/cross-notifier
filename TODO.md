@@ -30,3 +30,13 @@ so `DebugReport` flags every toast as `dropped_degenerate`. The daemon's
 cards no longer use that chrome (they paint their own surface with no
 structural lines), but the fix still belongs in gameui: skip
 `thickness <= 0` lines inside `SurfacePainter` (or use `Option` slots).
+
+## Settings window: cursor shapes on Linux
+
+On Linux the settings window draws its own frame (`OWN_FRAME`), so its
+edges resize it through `TitleBar::resize_edge` → `drag_resize_window`.
+The daemon never sets a cursor, so the pointer doesn't change to a resize
+arrow over those edges (or to a text caret over the text fields). gameui
+already tracks a `CursorState`; the settings window should read it each
+frame and call `window.set_cursor`, picking the resize shape from
+`resize_edge` itself.

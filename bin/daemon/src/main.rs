@@ -261,7 +261,7 @@ impl App {
 
         // Start WebSocket clients for each configured server
         let mut client_handles = Vec::new();
-        for srv in &config.servers {
+        for srv in config.servers.iter().filter(|s| connectable(s)) {
             let handle = runtime.block_on(async {
                 client::spawn_client(
                     srv.url.clone(),
@@ -557,7 +557,7 @@ impl App {
             .config
             .servers
             .iter()
-            .filter(|s| matches(&s.url))
+            .filter(|s| matches(&s.url) && connectable(s))
             .cloned()
             .collect();
         if servers.is_empty() {
@@ -1412,15 +1412,6 @@ impl App {
             return;
         }
 
-        // Snapshot connection status for settings display
-        let connection_status: HashMap<String, ConnectionState> = {
-            let connections = self.connections.clone();
-            self._runtime.block_on(async {
-                let map = connections.read().await;
-                map.clone()
-            })
-        };
-
         let (gpu, host) = match (&self.gpu, &self.ui) {
             (Some(g), Some(h)) => (g, h),
             _ => return,
@@ -1431,7 +1422,6 @@ impl App {
             gpu,
             host,
             &self.config,
-            &connection_status,
             self.connections.clone(),
             self.event_proxy.clone(),
         );
@@ -1458,10 +1448,7 @@ impl App {
         };
 
         match &event {
-            WindowEvent::CloseRequested => {
-                self.settings = None;
-                info!("Settings window closed");
-            }
+            WindowEvent::CloseRequested => self.close_settings(),
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = &self.gpu
                     && let Some(settings) = &mut self.settings
@@ -1472,25 +1459,15 @@ impl App {
             }
             WindowEvent::RedrawRequested => {
                 // Render with the shared UiHost (renderer + atlas) plus the
-                // window's own state/input/theme/layers. gameui is immediate
-                // mode with instant animations, so no repaint deadline is
-                // needed — we redraw only in response to input.
+                // window's own state/input/theme/layers. Changes save on
+                // their own a moment later (see `about_to_wait`).
                 if let (Some(gpu), Some(host), Some(settings)) =
                     (&self.gpu, &mut self.ui, &mut self.settings)
                 {
                     settings.render(host, gpu);
                 }
-                // Check if settings window produced a result
-                let result = self.settings.as_mut().and_then(|s| s.take_result());
-                if let Some(result) = result {
-                    match result {
-                        settings::SettingsResult::Save(new_config) => {
-                            self.save_and_apply_config(new_config);
-                        }
-                        settings::SettingsResult::Cancel => {}
-                    }
-                    self.settings = None;
-                    info!("Settings window closed");
+                if self.settings.as_ref().is_some_and(|s| s.wants_close()) {
+                    self.close_settings();
                 }
             }
             _ => {
@@ -1501,6 +1478,17 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Close the settings window, saving what it hasn't saved yet.
+    fn close_settings(&mut self) {
+        let Some(mut settings) = self.settings.take() else {
+            return;
+        };
+        if let Some(config) = settings.take_save() {
+            self.save_and_apply_config(config);
+        }
+        info!("Settings window closed");
     }
 
     fn save_and_apply_config(&mut self, new_config: Config) {
@@ -1535,8 +1523,9 @@ impl App {
             // Drop old clients
             self.client_handles.clear();
 
-            // Spawn new clients
-            for srv in &self.config.servers {
+            // Spawn new clients. A server whose address can't be used
+            // stays in the config so it can be fixed, but isn't connected.
+            for srv in self.config.servers.iter().filter(|s| connectable(s)) {
                 let handle = self._runtime.block_on(async {
                     client::spawn_client(
                         srv.url.clone(),
@@ -1956,9 +1945,8 @@ impl ApplicationHandler<AppEvent> for App {
                 };
                 info!("{} {}", server_url, status);
                 self.tray_dirty = true;
-                // Nudge the settings window to repaint so its indicator reflects the new status.
-                if let Some(settings) = &self.settings {
-                    settings.window.request_redraw();
+                if let Some(settings) = &mut self.settings {
+                    settings.connection_changed(&server_url);
                 }
             }
             AppEvent::ServerInfoReceived { server_url, info } => {
@@ -2133,7 +2121,7 @@ impl ApplicationHandler<AppEvent> for App {
                 outcome,
             } => {
                 if let Some(settings) = &mut self.settings {
-                    settings.set_test_result(&url, &secret, outcome);
+                    settings.test_finished(&url, &secret, outcome);
                 }
             }
             AppEvent::SetDnd(choice) => {
@@ -2204,12 +2192,19 @@ impl ApplicationHandler<AppEvent> for App {
         }
 
         // Decide how long to sleep. Default: block until the next OS event —
-        // no busy polling. Time-based work (popup auto-expiry) folds in a
-        // `WaitUntil` deadline so we wake exactly when needed instead of
-        // redrawing every frame. (The settings window is immediate-mode with
-        // instant animations, so it only redraws in response to input.)
+        // no busy polling. Time-based work (popup auto-expiry, the settings
+        // window's caret and pending save) folds in a `WaitUntil` deadline
+        // so we wake exactly when needed instead of redrawing every frame.
         let now = Instant::now();
         let mut deadline: Option<Instant> = None;
+
+        let due = self.settings.as_mut().and_then(|s| s.take_due_save(now));
+        if let Some(config) = due {
+            self.save_and_apply_config(config);
+        }
+        if let Some(at) = self.settings.as_mut().and_then(|s| s.tick(now)) {
+            deadline = Some(deadline.map_or(at, |e| e.min(at)));
+        }
 
         // Popup auto-expiry: wake when the soonest card times out so
         // render_popup can prune it. Already-due => redraw immediately.
@@ -2237,6 +2232,12 @@ impl ApplicationHandler<AppEvent> for App {
             None => ControlFlow::Wait,
         });
     }
+}
+
+/// Whether a client should be started for `server`: one whose address
+/// isn't a WebSocket URL would only fail, over and over.
+fn connectable(server: &config::Server) -> bool {
+    settings::url_error(&server.url).is_none()
 }
 
 fn main() -> anyhow::Result<()> {
