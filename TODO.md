@@ -1,5 +1,13 @@
 # TODO
 
+## Center icons only come from `iconData` (daemon)
+
+`center.rs` `ensure_icons` decodes only a stored notification's
+`icon_data`, so a notification that arrived with just `iconPath` (or an
+`iconHref` the daemon resolved itself) shows its icon on the toast but none
+in the notification center. The toast's loaded `RgbaImage` (and its
+`IconBacking`) could be stored or reloaded through the same `icon.rs` path.
+
 ## Expired notification UI (daemon)
 
 When the server broadcasts an `expired` message (new WS message type added
