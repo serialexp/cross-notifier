@@ -511,6 +511,10 @@ impl App {
     /// Store every arrival folded into a toast in the center, each with the
     /// time it arrived.
     fn store_arrivals(&self, notification: &notification::Notification) {
+        // Another client resolved it: there is nothing left to act on.
+        if notification.resolved.is_some() {
+            return;
+        }
         let mut store = self.store.write().unwrap();
         for (payload, arrived_at) in notification.arrivals() {
             store.add_from_origin(
@@ -846,7 +850,7 @@ impl App {
 
             if !rect.contains(cx, cy) {
                 ClickHit::None
-            } else if card::close_rect(theme, rect).contains(cx, cy) {
+            } else if view.closable() && card::close_rect(theme, rect).contains(cx, cy) {
                 // Every card dismisses through its × key (shown on hover)…
                 ClickHit::Dismiss(id)
             } else if let Some(idx) = card::action_rects(list, theme, &view, rect)
@@ -1631,8 +1635,9 @@ impl App {
             // Track which of the topmost card's controls is under the cursor.
             // The widgets read hover from the cursor themselves; this only
             // decides whether a cursor move needs a redraw.
-            let dismiss_hovered =
-                topmost_hovered && card::close_rect(&theme, rect).contains(cx, cy);
+            let dismiss_hovered = topmost_hovered
+                && view.closable()
+                && card::close_rect(&theme, rect).contains(cx, cy);
             let hovered_action = if dismiss_hovered {
                 None
             } else {
@@ -1974,7 +1979,25 @@ impl ApplicationHandler<AppEvent> for App {
                     resolved.notification_id, resolved.resolved_by, resolved.success
                 );
                 if resolved.success {
-                    self.resolve_ongoing_notification(&server_key, &resolved.notification_id);
+                    let resolution = notification::Resolution {
+                        by: resolved.resolved_by.clone(),
+                        action: resolved.action_label.clone(),
+                    };
+                    if self
+                        .queue
+                        .mark_resolved(&server_key, &resolved.notification_id, resolution)
+                    {
+                        // Another client handled it: the toast says who and
+                        // leaves shortly; its stored copy goes now.
+                        self.store
+                            .write()
+                            .unwrap()
+                            .remove_by_key(&server_key, &resolved.notification_id);
+                        self.tray_dirty = true;
+                        self.needs_redraw = true;
+                    } else {
+                        self.resolve_ongoing_notification(&server_key, &resolved.notification_id);
+                    }
                 } else {
                     if let Some(n) = self.queue.visible().iter().find(|n| {
                         n.server_key == server_key && n.server_id == resolved.notification_id

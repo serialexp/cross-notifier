@@ -116,6 +116,24 @@ pub struct Notification {
     /// Earlier arrivals of this same notification (see `repeats`), oldest
     /// first, folded into this toast while it was on screen.
     pub earlier: Vec<Arrival>,
+
+    /// Set when another client resolved this exclusive notification: the
+    /// toast shows who took which action instead of its keys, then leaves
+    /// after [`RESOLVED_LINGER`] without going to the center.
+    pub resolved: Option<Resolution>,
+}
+
+/// How long a toast another client resolved stays on screen (the design's
+/// 2.5 s), so the user sees who handled it.
+pub const RESOLVED_LINGER: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// Who resolved an exclusive notification, and with which action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolution {
+    /// The resolving client's name (`X-Client-Name`); empty when it sent none.
+    pub by: String,
+    /// The label of the action it took.
+    pub action: String,
 }
 
 /// One arrival of a repeated notification.
@@ -164,6 +182,7 @@ impl Notification {
             expanded: false,
             action_states: vec![ActionState::Idle; action_count],
             earlier: Vec::new(),
+            resolved: None,
         }
     }
 
@@ -379,6 +398,36 @@ impl NotificationQueue {
         Some(self.notifications.remove(pos))
     }
 
+    /// Mark the toast for `server_id` as resolved by another client: it
+    /// shows `resolution` and leaves after [`RESOLVED_LINGER`]. A toast with
+    /// its own action running is left alone, since the resolution is this
+    /// client's and the caller removes the toast as usual. Returns whether a
+    /// toast was marked.
+    pub fn mark_resolved(
+        &mut self,
+        server_key: &str,
+        server_id: &str,
+        resolution: Resolution,
+    ) -> bool {
+        if server_id.is_empty() {
+            return false;
+        }
+        let Some(toast) = self
+            .notifications
+            .iter_mut()
+            .find(|n| n.server_key == server_key && n.server_id == server_id)
+        else {
+            return false;
+        };
+        if toast.action_states.contains(&ActionState::Loading) {
+            return false;
+        }
+        let linger = chrono::Duration::from_std(RESOLVED_LINGER).expect("linger fits");
+        toast.expires_at = Some(Utc::now() + linger);
+        toast.resolved = Some(resolution);
+        true
+    }
+
     pub fn len(&self) -> usize {
         self.notifications.len()
     }
@@ -426,6 +475,58 @@ mod tests {
         assert!(queue.remove_by_key("https://one", "am-1").is_some());
         assert_eq!(queue.len(), 1);
         assert_eq!(queue.visible()[0].server_key, "https://two");
+    }
+
+    fn resolution() -> Resolution {
+        Resolution {
+            by: "laptop".into(),
+            action: "Approve".into(),
+        }
+    }
+
+    fn exclusive(id: &str) -> NotificationPayload {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "title": "Deploy to production",
+            "exclusive": true,
+            "duration": 0,
+            "actions": [{"label": "Approve", "url": "https://deploy/approve"}]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_toast_resolved_elsewhere_shows_who_and_leaves_shortly() {
+        let mut queue = NotificationQueue::new();
+        queue.add("s".into(), "S".into(), exclusive("d-1"));
+        assert_eq!(queue.visible()[0].expires_at, None);
+
+        let before = Utc::now();
+        assert!(queue.mark_resolved("s", "d-1", resolution()));
+        let toast = &queue.visible()[0];
+        assert_eq!(toast.resolved, Some(resolution()));
+        let linger = chrono::Duration::from_std(RESOLVED_LINGER).unwrap();
+        let expires = toast.expires_at.expect("a resolved toast expires");
+        assert!(expires >= before + linger && expires <= Utc::now() + linger);
+    }
+
+    #[test]
+    fn a_toast_running_its_own_action_is_not_marked_resolved_elsewhere() {
+        let mut queue = NotificationQueue::new();
+        queue.add("s".into(), "S".into(), exclusive("d-1"));
+        queue.visible_mut_for_test()[0].action_states[0] = ActionState::Loading;
+        assert!(!queue.mark_resolved("s", "d-1", resolution()));
+        assert_eq!(queue.visible()[0].resolved, None);
+    }
+
+    #[test]
+    fn only_the_resolved_servers_toast_is_marked() {
+        let mut queue = NotificationQueue::new();
+        queue.add("s".into(), "S".into(), exclusive("d-1"));
+        assert!(!queue.mark_resolved("other", "d-1", resolution()));
+        assert!(!queue.mark_resolved("s", "d-2", resolution()));
+        assert!(!queue.mark_resolved("s", "", resolution()));
+        assert_eq!(queue.visible()[0].resolved, None);
     }
 
     fn repeat(source: &str, title: &str, message: &str) -> NotificationPayload {

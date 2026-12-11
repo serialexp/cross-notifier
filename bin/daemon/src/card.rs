@@ -17,7 +17,7 @@ use wgpu_gameui::{
     TextBlock, TextSize, Theme, Tone, Weight, WrapMode,
 };
 
-use crate::notification::{ActionState, Notification};
+use crate::notification::{ActionState, Notification, Resolution};
 use crate::server::{LOCAL_SERVER_KEY, LOCAL_SERVER_LABEL};
 
 /// Width of a popup card.
@@ -111,6 +111,12 @@ const LABEL_GAP: f32 = 8.0;
 /// Height of one stack label, padding included.
 const LABEL_H: f32 = LABEL_PAD * 2.0 + LABEL_LINE_H;
 
+/// The design's `--ok` green: the success status bar and the "Resolved by"
+/// line.
+fn success() -> [f32; 4] {
+    oklch(0.7, 0.14, 145.0, 1.0)
+}
+
 /// Map a notification's `status` string onto Forge's severity tones.
 pub fn severity(status: &str) -> Severity {
     match status {
@@ -126,7 +132,7 @@ pub fn severity(status: &str) -> Severity {
 pub fn status_color(theme: &Theme, severity: Severity) -> [f32; 4] {
     match severity {
         Severity::Info => theme.info,
-        Severity::Success => oklch(0.7, 0.14, 145.0, 1.0),
+        Severity::Success => success(),
         Severity::Warning => oklch(0.78, 0.14, 75.0, 1.0),
         Severity::Error => oklch(0.62, 0.18, 25.0, 1.0),
     }
@@ -234,6 +240,10 @@ pub struct CardView<'a> {
     /// An expanded group: its arrivals listed under the metadata, and
     /// Dismiss All / Show less keys after the actions.
     pub arrivals: Option<ArrivalList>,
+    /// Another client resolved the notification: this line ("✓ Resolved by
+    /// laptop · Approve") takes the place of the action keys, and the card
+    /// has no × key.
+    pub resolved: Option<String>,
 }
 
 impl<'a> CardView<'a> {
@@ -247,23 +257,33 @@ impl<'a> CardView<'a> {
             notification.payload.exclusive,
             None,
         );
-        let actions: Vec<_> = notification
-            .payload
-            .actions
-            .iter()
-            .enumerate()
-            .map(|(i, action)| CardAction {
-                label: &action.label,
-                state: notification.action_states.get(i).copied(),
-            })
-            .collect();
+        let resolved = notification.resolved.as_ref().map(resolved_text);
+        let actions: Vec<_> = if resolved.is_some() {
+            Vec::new()
+        } else {
+            notification
+                .payload
+                .actions
+                .iter()
+                .enumerate()
+                .map(|(i, action)| CardAction {
+                    label: &action.label,
+                    state: notification.action_states.get(i).copied(),
+                })
+                .collect()
+        };
         Self {
             kind: CardKind::Toast,
             title: notification.title(),
             message: notification.message(),
             meta,
             via_server,
-            severity: severity(notification.status()),
+            // A resolved notification's status bar turns to success.
+            severity: if resolved.is_some() {
+                Severity::Success
+            } else {
+                severity(notification.status())
+            },
             icon_key: notification
                 .icon
                 .is_some()
@@ -272,7 +292,14 @@ impl<'a> CardView<'a> {
             ongoing: false,
             repeats: notification.repeat_count(),
             arrivals: None,
+            resolved,
         }
+    }
+
+    /// Whether the card shows a × key while hovered. A resolved card is
+    /// already on its way out, so it has none.
+    pub fn closable(&self) -> bool {
+        self.resolved.is_none()
     }
 
     /// Caption of an expanded group's key that removes every arrival.
@@ -287,6 +314,21 @@ impl<'a> CardView<'a> {
         self.actions
             .iter()
             .all(|action| action.state == Some(ActionState::Disabled))
+    }
+}
+
+/// The line a resolved card shows: who resolved it, and with which action.
+/// A client that sent no name reads "another client".
+pub fn resolved_text(resolution: &Resolution) -> String {
+    let by = if resolution.by.trim().is_empty() {
+        "another client"
+    } else {
+        resolution.by.as_str()
+    };
+    if resolution.action.is_empty() {
+        format!("\u{2713} Resolved by {by}")
+    } else {
+        format!("\u{2713} Resolved by {by} \u{b7} {}", resolution.action)
     }
 }
 
@@ -365,6 +407,8 @@ struct Layout {
     meta_icon_w: f32,
     /// Height of the action row (0 without actions or group keys).
     action_h: f32,
+    /// Height of the "Resolved by" line (0 on a card nobody resolved).
+    resolved_h: f32,
     /// Height of an expanded group's list of arrivals (0 without one).
     list_h: f32,
     /// Width of the list's time column: the design's 34 px, or the widest
@@ -430,6 +474,13 @@ impl Layout {
         } else {
             ACTION_KEY_H
         };
+        let resolved_h = match &view.resolved {
+            Some(text) => {
+                list.measure_block(&resolved_block(s, text, 0.0, 0.0, text_w))
+                    .1
+            }
+            None => 0.0,
+        };
         let (list_h, time_w) = match &view.arrivals {
             Some(arrivals) => (
                 LIST_BORDER * 2.0 + ROW_H * arrivals.lines() as f32,
@@ -455,6 +506,7 @@ impl Layout {
             meta_h,
             meta_icon_w,
             action_h,
+            resolved_h,
             list_h,
             time_w,
             has_body,
@@ -508,7 +560,12 @@ impl Layout {
         } else {
             0.0
         };
-        self.meta_h + arrivals + actions
+        let resolved = if self.resolved_h > 0.0 {
+            TEXT_GAP + ACTION_MARGIN + self.resolved_h
+        } else {
+            0.0
+        };
+        self.meta_h + arrivals + actions + resolved
     }
 
     /// Height of the title, body and footer rows.
@@ -566,6 +623,16 @@ fn meta_block(s: &StyleResolver, text: &str, x: f32, y: f32, w: f32) -> TextBloc
     s.mono_block(text, x, y, TextSize::Meta, Ink::Muted)
         .with_size(META_SIZE)
         .with_line_height(META_SIZE * META_LEADING)
+        .with_max_width(w)
+        .with_ellipsis()
+}
+
+/// The "Resolved by" line: the metadata's mono size, in the success green.
+fn resolved_block(s: &StyleResolver, text: &str, x: f32, y: f32, w: f32) -> TextBlock {
+    s.mono_block(text, x, y, TextSize::Meta, Ink::Muted)
+        .with_size(META_SIZE)
+        .with_line_height(META_SIZE * META_LEADING)
+        .with_color_f32(success())
         .with_max_width(w)
         .with_ellipsis()
 }
@@ -1103,6 +1170,11 @@ pub fn draw_card(list: &mut DrawList, theme: &Theme, view: &CardView, paint: Car
             if let (Some(arrivals), Some(well)) = (&view.arrivals, well) {
                 draw_arrivals(list, &s, arrivals, well, layout.time_w, hovered_row);
             }
+            if let Some(text) = &view.resolved {
+                // The last line of the footer.
+                let y = y + layout.footer_h() - layout.resolved_h;
+                list.text(resolved_block(&s, text, layout.text_x, y, layout.text_w));
+            }
         },
     );
 
@@ -1110,7 +1182,7 @@ pub fn draw_card(list: &mut DrawList, theme: &Theme, view: &CardView, paint: Car
         return;
     };
     let actions = action_rects(list, theme, view, rect);
-    let close = paint.hovered.then(|| close_rect(theme, rect));
+    let close = (paint.hovered && view.closable()).then(|| close_rect(theme, rect));
     let group_keys = group_key_rects(list, theme, view, rect);
     let row_close = hovered_row
         .zip(well)
@@ -1644,6 +1716,85 @@ mod tests {
         }
     }
 
+    fn resolved_elsewhere() -> Notification {
+        let mut n = notification(
+            1,
+            "v1.2.3 is ready. Approve to roll it out to all regions.",
+            &["Approve", "Reject"],
+        );
+        n.payload.exclusive = true;
+        n.payload.status = "warning".to_string();
+        n.resolved = Some(Resolution {
+            by: "laptop".to_string(),
+            action: "Approve".to_string(),
+        });
+        n
+    }
+
+    #[test]
+    fn a_toast_resolved_elsewhere_says_who_in_place_of_its_keys() {
+        let n = resolved_elsewhere();
+        let view = CardView::popup(&n);
+        assert!(view.actions.is_empty());
+        assert_eq!(view.severity, Severity::Success);
+        assert_eq!(
+            view.resolved.as_deref(),
+            Some("\u{2713} Resolved by laptop \u{b7} Approve")
+        );
+        let (mut layers, height) = validate(&[n], 0.0);
+        let text =
+            DebugReport::measured_layers(&mut layers, Rect::new(0.0, 0.0, FRAME_W, height.ceil()))
+                .to_text();
+        assert!(text.contains("Resolved by laptop"), "{text}");
+        assert!(!text.contains("Reject"), "{text}");
+    }
+
+    #[test]
+    fn a_resolved_toast_keeps_its_resting_height_and_has_no_close_key() {
+        let theme = Theme::forge();
+        let mut n = resolved_elsewhere();
+        n.server_key = LOCAL_SERVER_KEY.to_string();
+        n.server_label = LOCAL_SERVER_LABEL.to_string();
+        let view = CardView::popup(&n);
+        assert!(!view.closable());
+        let mut list = DrawList::with_font_system(shared_font_system());
+        assert_eq!(
+            card_height(&mut list, &theme, &view, CARD_W, 0.0),
+            TOAST_MIN_H
+        );
+        let rect = popup_front_rect(&mut list, &theme, &view, 0, 0.0);
+        draw_card(
+            &mut list,
+            &theme,
+            &view,
+            CardPaint {
+                rect,
+                expand_t: 0.0,
+                hovered: true,
+                controls: Some(AWAY),
+                behind: false,
+            },
+        );
+        assert_eq!(list.icons_msdf.len(), 0);
+    }
+
+    #[test]
+    fn a_resolution_without_a_client_name_credits_another_client() {
+        let unnamed = Resolution {
+            by: " ".to_string(),
+            action: "Approve".to_string(),
+        };
+        assert_eq!(
+            resolved_text(&unnamed),
+            "\u{2713} Resolved by another client \u{b7} Approve"
+        );
+        let no_label = Resolution {
+            by: "laptop".to_string(),
+            action: String::new(),
+        };
+        assert_eq!(resolved_text(&no_label), "\u{2713} Resolved by laptop");
+    }
+
     #[test]
     fn only_cards_with_nothing_to_act_on_dismiss_on_a_body_click() {
         let plain = notification(1, "Body", &[]);
@@ -1860,5 +2011,24 @@ mod tests {
         wgpu_gameui::write_png(output.join("collapsed.png"), &pixels, size)
             .expect("write collapsed popup screenshot");
         println!("wrote {}", output.join("collapsed.png").display());
+
+        // Resolved by another client (the design's "exclusive · resolved
+        // elsewhere" toast).
+        let resolved = [resolved_elsewhere()];
+        let height = build_popup_frame(
+            &mut layers,
+            &theme,
+            &resolved,
+            0,
+            false,
+            0.0,
+            1.0,
+            (-1.0, -1.0),
+        );
+        let size = (FRAME_W as u32, height.ceil() as u32);
+        let pixels = gpu.capture_layers(&layers, size, wgpu_gameui::Srgb::TRANSPARENT);
+        wgpu_gameui::write_png(output.join("resolved.png"), &pixels, size)
+            .expect("write resolved popup screenshot");
+        println!("wrote {}", output.join("resolved.png").display());
     }
 }

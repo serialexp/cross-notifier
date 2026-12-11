@@ -610,6 +610,7 @@ impl CenterFrameState {
             ongoing: notif.ongoing,
             repeats: 1,
             arrivals: None,
+            resolved: None,
         }
     }
 
