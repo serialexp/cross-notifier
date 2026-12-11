@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/core", "crates/calendar", "bin/server", "bin/daemon"]
 
 [workspace.package]
-version = "0.11.8"
+version = "0.12.0"
 edition = "2024"
 
 [workspace.dependencies]
