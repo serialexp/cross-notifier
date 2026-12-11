@@ -1,12 +1,11 @@
 # TODO
 
-## Center icons only come from `iconData` (daemon)
+## wgpu-gameui dependency notes are stale (daemon)
 
-`center.rs` `ensure_icons` decodes only a stored notification's
-`icon_data`, so a notification that arrived with just `iconPath` (or an
-`iconHref` the daemon resolved itself) shows its icon on the toast but none
-in the notification center. The toast's loaded `RgbaImage` (and its
-`IconBacking`) could be stored or reloaded through the same `icon.rs` path.
+`bin/daemon/Cargo.toml` says gameui "0.7.0 is not on crates.io; pinned to
+its release tag on gothab" next to a `v0.8.1` tag, and CLAUDE.md also says
+it is not on crates.io. Check whether it is published there now and either
+switch to the crates.io dependency or fix both comments.
 
 ## Expired notification UI (daemon)
 

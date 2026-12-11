@@ -19,7 +19,7 @@ use wgpu_gameui::{
 
 use crate::card::{self, ArrivalList, ArrivalRow, CardAction, CardKind, CardPaint, CardView};
 use crate::gpu::WindowSurface;
-use crate::icon::IconBacking;
+use crate::icon::{IconBacking, IconCache};
 use crate::notification::ActionState;
 use crate::repeats::{self, Group, RepeatKey};
 use crate::store::{SharedStore, StoredNotification};
@@ -191,11 +191,6 @@ fn dnd_switch_rect(theme: &Theme, x_offset: f32, panel_h: f32) -> GRect {
     )
 }
 
-/// Stable atlas key for a stored notification's icon.
-fn icon_key(id: i64) -> String {
-    format!("center-{id}")
-}
-
 /// Paint the sheets peeking out below a collapsed group's card at `card`.
 fn draw_peeks(list: &mut DrawList, card: GRect) {
     for (inset, drop, fill) in PEEKS {
@@ -317,8 +312,9 @@ struct CenterFrameState {
     /// Groups listing their arrivals.
     expanded_groups: HashSet<RepeatKey>,
     expand_states: HashMap<i64, f32>,
-    /// Stored notifications whose icon is registered, and how it is backed.
-    icons: HashMap<i64, IconBacking>,
+    /// Stored notifications' icons by cache id: how each is backed, or
+    /// `None` when it could not be loaded. Drawn under `ui::icon_key`.
+    icons: HashMap<String, Option<IconBacking>>,
 }
 
 impl CenterFrameState {
@@ -569,6 +565,7 @@ impl CenterFrameState {
     /// The card for one stored notification.
     fn notification_view<'a>(&self, notif: &'a StoredNotification) -> CardView<'a> {
         let via_server = card::via_server(&notif.server_key, &notif.server_label);
+        let backing = self.icons.get(&notif.payload.icon_id).copied().flatten();
         CardView {
             kind: CardKind::Center,
             title: &notif.payload.title,
@@ -582,11 +579,8 @@ impl CenterFrameState {
             ),
             via_server,
             severity: card::severity(&notif.payload.status),
-            icon_key: self
-                .icons
-                .contains_key(&notif.id)
-                .then(|| icon_key(notif.id)),
-            icon_backing: self.icons.get(&notif.id).copied().unwrap_or_default(),
+            icon_key: backing.map(|_| crate::ui::icon_key(&notif.payload.icon_id)),
+            icon_backing: backing.unwrap_or_default(),
             actions: if notif.timed_out && !notif.payload.actions.is_empty() {
                 // The response window closed: the actions can no longer be
                 // taken, so one disabled pill says why they are gone.
@@ -712,40 +706,40 @@ impl CenterState {
         self.frame.toggle_group(key);
     }
 
-    /// Register icons (in the shared atlas) for notifications that don't have one
-    /// yet. Keyed `center-{id}`; drawn later via `DrawList::icon`.
-    pub fn ensure_icons(&mut self, store: &SharedStore, host: &mut UiHost) {
+    /// Make each stored notification's icon drawable: loaded from the cache
+    /// into the shared atlas the first time any window shows it. Asked of
+    /// the host every frame (a map lookup once loaded), since the app may
+    /// have dropped an icon from the atlas while no notification used it.
+    pub fn ensure_icons(&mut self, store: &SharedStore, host: &mut UiHost, cache: &IconCache) {
         let store = store.read().unwrap();
         for notif in store.list() {
-            if self.frame.icons.contains_key(&notif.id) {
+            let icon_id = &notif.payload.icon_id;
+            if icon_id.is_empty() {
                 continue;
             }
-            if !notif.payload.icon_data.is_empty()
-                && let Ok(img) = crate::icon::load_from_base64_pub(&notif.payload.icon_data)
-            {
-                host.register_image(&icon_key(notif.id), &img);
-                self.frame
-                    .icons
-                    .insert(notif.id, crate::icon::backing(&img));
+            let backing = host.icon(cache, icon_id);
+            match self.frame.icons.get_mut(icon_id) {
+                Some(held) => *held = backing,
+                None => {
+                    self.frame.icons.insert(icon_id.clone(), backing);
+                }
             }
         }
     }
 
-    /// Drop atlas images + expand state for notifications no longer in the store.
-    pub fn prune_icons(&mut self, store: &SharedStore, host: &mut UiHost) {
+    /// Forget icons and expand state of notifications no longer in the store.
+    /// (The atlas itself is pruned by the app, which also knows the popup's.)
+    pub fn prune_icons(&mut self, store: &SharedStore) {
         let store = store.read().unwrap();
         let ids: HashSet<i64> = store.list().iter().map(|n| n.id).collect();
-        let stale: Vec<i64> = self
-            .frame
-            .icons
-            .keys()
-            .filter(|id| !ids.contains(id))
-            .copied()
+        let icon_ids: HashSet<&str> = store
+            .list()
+            .iter()
+            .map(|n| n.payload.icon_id.as_str())
             .collect();
-        for id in stale {
-            host.unregister_image(&icon_key(id));
-            self.frame.icons.remove(&id);
-        }
+        self.frame
+            .icons
+            .retain(|id, _| icon_ids.contains(id.as_str()));
         self.frame.expand_states.retain(|id, _| ids.contains(id));
     }
 

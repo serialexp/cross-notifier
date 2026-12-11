@@ -354,6 +354,7 @@ mod tests {
             icon_data: String::new(),
             icon_href: String::new(),
             icon_path: String::new(),
+            icon_id: String::new(),
             duration: 0,
             actions: Vec::new(),
             exclusive: false,

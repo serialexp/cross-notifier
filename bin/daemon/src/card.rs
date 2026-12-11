@@ -292,9 +292,8 @@ impl<'a> CardView<'a> {
             },
             icon_key: notification
                 .icon
-                .is_some()
-                .then(|| format!("popup-{}", notification.id)),
-            icon_backing: notification.icon_backing,
+                .map(|_| crate::ui::icon_key(&notification.payload.icon_id)),
+            icon_backing: notification.icon.unwrap_or_default(),
             actions,
             ongoing: false,
             repeats: notification.repeat_count(),
@@ -1854,8 +1853,7 @@ mod tests {
     fn drawn_icon(backing: IconBacking) -> ((f32, f32, f32, f32), Rect) {
         let theme = Theme::forge();
         let mut n = notification(1, "Body", &[]);
-        n.icon = Some(image::RgbaImage::new(48, 48));
-        n.icon_backing = backing;
+        n.icon = Some(backing);
         let view = CardView::popup(&n);
         let mut list = DrawList::with_font_system(shared_font_system());
         let rect = popup_front_rect(&mut list, &theme, &view, 0, 0.0);
@@ -1903,8 +1901,7 @@ mod tests {
             "5xx rate above 2% for 5 minutes on api-prod.",
             &["Open Console"],
         );
-        n.icon = Some(image::RgbaImage::new(48, 48));
-        n.icon_backing = IconBacking::Plate;
+        n.icon = Some(IconBacking::Plate);
         validate(&[n], 0.0);
     }
 
@@ -2166,11 +2163,11 @@ mod tests {
             );
             n.payload.title = "CloudWatch alarm: api-5xx-rate".to_string();
             n.payload.status = "error".to_string();
-            n.icon = Some(logo.clone());
-            n.icon_backing = backing;
+            n.payload.icon_id = "a".repeat(64);
+            n.icon = Some(backing);
             gpu.renderer()
                 .load_image_rgba8(
-                    "popup-1",
+                    &crate::ui::icon_key(&n.payload.icon_id),
                     48,
                     48,
                     logo.as_raw(),

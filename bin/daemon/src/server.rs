@@ -24,6 +24,7 @@ use tracing::{error, info};
 use winit::event_loop::EventLoopProxy;
 
 use crate::app::AppEvent;
+use crate::icon::IconCache;
 use crate::notification::NotificationPayload;
 use crate::protocol::{ExpiredMessage, ResolvedMessage, ServerCalendarInfo};
 use crate::store::SharedStore;
@@ -58,6 +59,7 @@ struct AppState {
     event_proxy: Option<EventLoopProxy<AppEvent>>,
     connections: ConnectionMap,
     store: SharedStore,
+    icons: IconCache,
 }
 
 impl AppState {
@@ -73,6 +75,7 @@ pub async fn run_server(
     event_proxy: EventLoopProxy<AppEvent>,
     connections: ConnectionMap,
     store: SharedStore,
+    icons: IconCache,
     core: CoreState,
     calendar_slot: CalendarHandleSlot,
 ) {
@@ -80,9 +83,10 @@ pub async fn run_server(
         event_proxy: Some(event_proxy.clone()),
         connections,
         store,
+        icons: icons.clone(),
     };
 
-    spawn_local_bridge(core.clone(), event_proxy).await;
+    spawn_local_bridge(core.clone(), icons, event_proxy).await;
 
     let daemon_routes = Router::new()
         .route("/status", get(handle_status))
@@ -124,17 +128,26 @@ pub async fn run_server(
 /// messages into the winit event loop as the appropriate AppEvent. The
 /// daemon then reacts exactly as it would for a WebSocket-delivered
 /// notification from a remote server.
-async fn spawn_local_bridge(core: CoreState, event_proxy: EventLoopProxy<AppEvent>) {
+async fn spawn_local_bridge(
+    core: CoreState,
+    icons: IconCache,
+    event_proxy: EventLoopProxy<AppEvent>,
+) {
     let (sub, mut rx) = Subscriber::new(LOCAL_SERVER_LABEL);
     core.add_subscriber(sub).await;
     tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             let ev = match msg {
-                OutboundMessage::Notification(n) => AppEvent::IncomingNotification {
-                    server_key: LOCAL_SERVER_KEY.to_string(),
-                    server_label: LOCAL_SERVER_LABEL.to_string(),
-                    payload: core_notification_to_payload(n),
-                },
+                OutboundMessage::Notification(n) => {
+                    // Awaited in line, so arrivals keep their order.
+                    let mut payload = core_notification_to_payload(n);
+                    icons.resolve(&mut payload).await;
+                    AppEvent::IncomingNotification {
+                        server_key: LOCAL_SERVER_KEY.to_string(),
+                        server_label: LOCAL_SERVER_LABEL.to_string(),
+                        payload,
+                    }
+                }
                 OutboundMessage::Resolved(r) => AppEvent::NotificationResolved {
                     server_key: LOCAL_SERVER_KEY.to_string(),
                     resolved: ResolvedMessage {
@@ -270,6 +283,7 @@ fn core_notification_to_payload(n: cross_notifier_core::Notification) -> Notific
         icon_data: n.icon_data,
         icon_href: n.icon_href,
         icon_path: n.icon_path,
+        icon_id: String::new(),
         duration: n.duration as i32,
         actions: n
             .actions
@@ -309,6 +323,7 @@ struct CenterNotificationResponse {
     message: String,
     status: String,
     source: String,
+    /// The cached icon as base64 PNG, empty when there is none.
     icon_data: String,
     server_label: String,
     actions: Vec<crate::notification::Action>,
@@ -318,22 +333,35 @@ struct CenterNotificationResponse {
 async fn handle_center_list(
     State(state): State<AppState>,
 ) -> Json<Vec<CenterNotificationResponse>> {
-    let store = state.store.read().unwrap();
-    let items: Vec<_> = store
-        .list()
-        .iter()
-        .map(|n| CenterNotificationResponse {
-            id: n.id,
-            title: n.payload.title.clone(),
-            message: n.payload.message.clone(),
-            status: n.payload.status.clone(),
-            source: n.payload.source.clone(),
-            icon_data: n.payload.icon_data.clone(),
-            server_label: n.server_label.clone(),
-            actions: n.payload.actions.clone(),
-            created_at: n.created_at,
-        })
-        .collect();
+    let listed: Vec<_> = state.store.read().unwrap().list().to_vec();
+    // Icons come off disk, so read them away from the async workers.
+    let icons = state.icons.clone();
+    let items = tokio::task::spawn_blocking(move || {
+        use base64::Engine;
+        listed
+            .into_iter()
+            .map(|n| CenterNotificationResponse {
+                id: n.id,
+                icon_data: if n.payload.icon_id.is_empty() {
+                    String::new()
+                } else {
+                    icons
+                        .load_png(&n.payload.icon_id)
+                        .map(|png| base64::engine::general_purpose::STANDARD.encode(png))
+                        .unwrap_or_default()
+                },
+                title: n.payload.title,
+                message: n.payload.message,
+                status: n.payload.status,
+                source: n.payload.source,
+                server_label: n.server_label,
+                actions: n.payload.actions,
+                created_at: n.created_at,
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
     Json(items)
 }
 
@@ -395,6 +423,7 @@ mod tests {
             event_proxy: None, // No event loop in tests
             connections: Arc::new(RwLock::new(HashMap::new())),
             store,
+            icons: IconCache::new(dir.path().join("icons")),
         };
         (state, dir)
     }
@@ -433,6 +462,7 @@ mod tests {
             icon_data: String::new(),
             icon_href: String::new(),
             icon_path: String::new(),
+            icon_id: String::new(),
             duration: 0,
             actions: Vec::new(),
             exclusive: false,
@@ -486,6 +516,49 @@ mod tests {
         let items: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["title"], "Hello");
+    }
+
+    #[tokio::test]
+    async fn test_center_list_serves_the_cached_icon() {
+        use base64::Engine;
+        let (state, _dir) = make_test_state();
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let mut with_icon = make_test_payload("Icon", "");
+        with_icon.icon_id = state.icons.put(&png).unwrap();
+        let stored = state.icons.load_png(&with_icon.icon_id).unwrap();
+        {
+            let mut store = state.store.write().unwrap();
+            store.add(with_icon, "s".into());
+            store.add(make_test_payload("Plain", ""), "s".into());
+        }
+        let app = make_router(state);
+
+        let response = app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/center")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let items: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        let icon_of = |title: &str| {
+            items.iter().find(|i| i["title"] == title).unwrap()["iconData"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            icon_of("Icon"),
+            base64::engine::general_purpose::STANDARD.encode(stored)
+        );
+        assert_eq!(icon_of("Plain"), "");
     }
 
     #[tokio::test]

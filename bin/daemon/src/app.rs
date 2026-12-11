@@ -50,12 +50,6 @@ pub enum AppEvent {
         expired: ExpiredMessage,
     },
 
-    /// Icon fetched asynchronously (from URL), ready for GPU upload.
-    IconLoaded {
-        notification_id: i64,
-        image: image::RgbaImage,
-    },
-
     /// Toggle the notification center window.
     ToggleCenter,
 
@@ -171,11 +165,6 @@ impl std::fmt::Debug for AppEvent {
                     "NotificationExpired({}, {})",
                     expired.notification_id, server_key
                 )
-            }
-            Self::IconLoaded {
-                notification_id, ..
-            } => {
-                write!(f, "IconLoaded({})", notification_id)
             }
             Self::ToggleCenter => write!(f, "ToggleCenter"),
             Self::CenterDirty => write!(f, "CenterDirty"),

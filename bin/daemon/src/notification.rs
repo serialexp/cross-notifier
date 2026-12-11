@@ -61,6 +61,12 @@ pub struct NotificationPayload {
     #[serde(default)]
     pub icon_path: String,
 
+    /// The daemon's own reference to this notification's icon in the
+    /// [`crate::icon::IconCache`], set by [`crate::icon::IconCache::resolve`]
+    /// in place of the three sources above. A sender's value is never kept.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon_id: String,
+
     /// Display duration in seconds. >0 = auto-close, <=0 = persistent.
     #[serde(default)]
     pub duration: i32,
@@ -100,11 +106,9 @@ pub struct Notification {
     /// Original payload.
     pub payload: NotificationPayload,
 
-    /// Decoded icon image. Present iff the notification has an icon; also the
-    /// signal that an atlas image is registered under key `popup-{id}`.
-    pub icon: Option<image::RgbaImage>,
-    /// Whether the icon sits on a light plate, decided when it loaded.
-    pub icon_backing: crate::icon::IconBacking,
+    /// How the icon named by `payload.icon_id` is backed, once it is in
+    /// the atlas (see `UiHost::icon`); `None` while the toast has no icon.
+    pub icon: Option<crate::icon::IconBacking>,
 
     pub created_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
@@ -179,7 +183,6 @@ impl Notification {
             server_label,
             payload,
             icon: None,
-            icon_backing: crate::icon::IconBacking::Bare,
             created_at: now,
             expires_at,
             expanded: false,
@@ -278,9 +281,7 @@ impl NotificationQueue {
                 crate::repeats::repeat_key(&n.server_key, &n.payload).as_ref() == Some(&key)
                     && !n.action_states.contains(&ActionState::Loading)
                     && n.payload.store_on_expire == payload.store_on_expire
-                    && n.payload.icon_data == payload.icon_data
-                    && n.payload.icon_href == payload.icon_href
-                    && n.payload.icon_path == payload.icon_path
+                    && n.payload.icon_id == payload.icon_id
             })
             .map(|n| n.id)
     }
@@ -608,7 +609,7 @@ mod tests {
         let mut queue = NotificationQueue::new();
         let id = queue.add("s".into(), "S".into(), repeat("aws", "Renewed", ""));
         let mut other_icon = repeat("aws", "Renewed", "");
-        other_icon.icon_href = "https://example.test/icon.png".to_string();
+        other_icon.icon_id = "a".repeat(64);
         let mut not_stored = repeat("aws", "Renewed", "");
         not_stored.store_on_expire = !not_stored.store_on_expire;
         for payload in [other_icon, not_stored] {

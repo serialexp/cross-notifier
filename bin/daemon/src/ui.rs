@@ -12,7 +12,7 @@
 // the app's responsibility — which is exactly what makes transparent windows
 // work: we clear to `TRANSPARENT`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use wgpu_gameui::{
@@ -21,9 +21,11 @@ use wgpu_gameui::{
 };
 
 use crate::gpu::{GpuContext, WindowSurface};
+use crate::icon::{IconBacking, IconCache};
 
-/// Largest edge the shared icon atlas may grow to. Icons are 48 px squares
-/// (`icon::ICON_SIZE`), so 2048 holds well over a thousand of them.
+/// Largest edge the shared icon atlas may grow to. Icons are 64 px squares
+/// (`icon::ICON_SIZE`) and each distinct one is uploaded once, so 2048 holds
+/// about a thousand different icons.
 const ICON_ATLAS_MAX: u32 = 2048;
 
 /// Shared gameui rendering host. One per `GpuContext`, serving every window.
@@ -33,10 +35,10 @@ pub struct UiHost {
     /// The theme every window draws with (see [`theme`]). Shared so the
     /// render paths can hold it while other `App` fields are borrowed.
     pub theme: Arc<Theme>,
-    /// Image-atlas keys currently registered in `renderer`, so we upload each
-    /// icon once and can drop it on dismissal. Both the popup (`popup-{id}`) and
-    /// the center (`center-{id}`) register into the same shared atlas.
-    registered: HashSet<String>,
+    /// Cached icons looked up so far, by icon id: how each is backed, or
+    /// `None` when it could not be loaded (not tried again). A loaded one is
+    /// in the atlas under [`icon_key`], shared by the popup and the center.
+    icons: HashMap<String, Option<IconBacking>>,
     /// Shared atlas every notification icon is packed into, so a frame's icons
     /// draw together instead of switching textures per card.
     icon_atlas: AtlasId,
@@ -59,7 +61,7 @@ impl UiHost {
             renderer,
             font_system,
             theme: Arc::new(theme()),
-            registered: HashSet::new(),
+            icons: HashMap::new(),
             icon_atlas,
         }
     }
@@ -71,13 +73,46 @@ impl UiHost {
         DrawList::with_font_system(self.font_system.clone())
     }
 
-    /// Register an RGBA image in the shared atlas under `key` (idempotent — a
-    /// second call for the same key is a no-op). Draw it later with
-    /// `DrawList::icon(key, ..)`, which resolves the key against the atlas.
-    pub fn register_image(&mut self, key: &str, img: &image::RgbaImage) {
-        if self.registered.contains(key) {
-            return;
+    /// Make cached icon `id` drawable under [`icon_key`]`(id)`, loading it
+    /// from `cache` the first time, and say how it is backed. `None` when
+    /// there is no icon (an empty id) or it could not be loaded.
+    pub fn icon(&mut self, cache: &IconCache, id: &str) -> Option<IconBacking> {
+        if id.is_empty() {
+            return None;
         }
+        if let Some(held) = self.icons.get(id) {
+            return *held;
+        }
+        let backing = match cache.load(id) {
+            Ok(img) => self
+                .register_image(&icon_key(id), &img)
+                .then(|| crate::icon::backing(&img)),
+            Err(e) => {
+                tracing::warn!("Failed to load icon {id}: {e:#}");
+                None
+            }
+        };
+        self.icons.insert(id.to_string(), backing);
+        backing
+    }
+
+    /// Drop every icon not in `keep` from the atlas, so its space can be
+    /// reclaimed.
+    pub fn retain_icons(&mut self, keep: &HashSet<String>) {
+        let renderer = &mut self.renderer;
+        self.icons.retain(|id, backing| {
+            let kept = keep.contains(id);
+            if !kept && backing.is_some() {
+                renderer.unload_image(&icon_key(id));
+            }
+            kept
+        });
+    }
+
+    /// Upload an RGBA image into the shared atlas under `key`. Draw it later
+    /// with `DrawList::icon(key, ..)`, which resolves the key against the
+    /// atlas. Returns whether it loaded.
+    fn register_image(&mut self, key: &str, img: &image::RgbaImage) -> bool {
         let (w, h) = img.dimensions();
         let atlas = Placement::Atlas(self.icon_atlas);
         let mut loaded = self
@@ -97,19 +132,18 @@ impl UiHost {
                 .load_image_rgba8(key, w, h, img.as_raw(), Placement::Own);
         }
         match loaded {
-            Ok(_) => {
-                self.registered.insert(key.to_string());
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!("Failed to load icon {key}: {e:?}");
+                false
             }
-            Err(e) => tracing::warn!("Failed to load icon {key}: {e:?}"),
         }
     }
+}
 
-    /// Drop a previously-registered image so its atlas space can be reclaimed.
-    pub fn unregister_image(&mut self, key: &str) {
-        if self.registered.remove(key) {
-            self.renderer.unload_image(key);
-        }
-    }
+/// Atlas key of cached icon `id` (see [`UiHost::icon`]).
+pub fn icon_key(id: &str) -> String {
+    format!("icon-{id}")
 }
 
 /// What a frame composites onto a window surface: one `DrawList`, or a whole

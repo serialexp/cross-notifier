@@ -23,7 +23,7 @@ mod theme;
 mod tray;
 mod ui;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -43,6 +43,7 @@ use cross_notifier_calendar::{CalendarHandleSlot, CalendarService};
 use cross_notifier_core::{ActionMessage as CoreActionMessage, CoreState};
 use dnd::{Dnd, DndChoice};
 use gpu::{GpuContext, WindowSurface};
+use icon::IconCache;
 use notification::{NotificationPayload, NotificationQueue};
 use server::{ConnectionMap, ConnectionState};
 use store::SharedStore;
@@ -65,6 +66,26 @@ fn popup_origin(monitor_pos: (i32, i32), monitor_size: (u32, u32), scale: f64) -
     (
         monitor_pos.0 + monitor_size.0 as i32 - phys_w - (edge_x * scale) as i32,
         monitor_pos.1 + (edge_y * scale) as i32,
+    )
+}
+
+/// Start the WebSocket client for `srv`.
+fn start_client(
+    runtime: &tokio::runtime::Runtime,
+    srv: &config::Server,
+    client_name: &str,
+    icons: &IconCache,
+    proxy: &EventLoopProxy<AppEvent>,
+) -> client::ClientHandle {
+    // spawn_client starts a task, so it needs the runtime entered.
+    let _guard = runtime.enter();
+    client::spawn_client(
+        srv.url.clone(),
+        srv.secret.clone(),
+        client_name.to_string(),
+        srv.label.clone(),
+        icons.clone(),
+        proxy.clone(),
     )
 }
 
@@ -189,6 +210,15 @@ struct App {
 
     // Something the tray shows changed; pushed once per event-loop turn.
     tray_dirty: bool,
+
+    // Icons on disk, shared with the clients and the HTTP server, and
+    // whether notifications changed since unused ones were last cleared.
+    icons: IconCache,
+    icons_dirty: bool,
+    // Unused icons may be left on disk, and when they were last cleared
+    // (`None`: not yet since starting).
+    icons_unswept: bool,
+    last_icon_sweep: Option<Instant>,
 }
 
 /// Outcome of routing an action click. `Coordinated` means a resolver
@@ -220,6 +250,7 @@ impl App {
         let store: SharedStore = Arc::new(std::sync::RwLock::new(store::NotificationStore::load(
             store::NotificationStore::default_path(),
         )));
+        let icons = IconCache::new(IconCache::default_dir());
 
         // Core with auth disabled (localhost only) — gives us the same
         // /notify, /notify/{id}/wait, /ws, /health, /openapi.* endpoints
@@ -255,6 +286,7 @@ impl App {
             server_proxy,
             server_connections,
             server_store,
+            icons.clone(),
             core.clone(),
             calendar_slot.clone(),
         ));
@@ -262,16 +294,13 @@ impl App {
         // Start WebSocket clients for each configured server
         let mut client_handles = Vec::new();
         for srv in config.servers.iter().filter(|s| connectable(s)) {
-            let handle = runtime.block_on(async {
-                client::spawn_client(
-                    srv.url.clone(),
-                    srv.secret.clone(),
-                    config.name.clone(),
-                    srv.label.clone(),
-                    event_proxy.clone(),
-                )
-            });
-            client_handles.push(handle);
+            client_handles.push(start_client(
+                &runtime,
+                srv,
+                &config.name,
+                &icons,
+                &event_proxy,
+            ));
         }
 
         // Watch config file for external changes
@@ -317,6 +346,10 @@ impl App {
             dnd_active,
             next_event: None,
             tray_dirty: false,
+            icons,
+            icons_dirty: true,
+            icons_unswept: true,
+            last_icon_sweep: None,
         }
     }
 
@@ -485,9 +518,6 @@ impl App {
     /// Move every toast on screen into the center and hide the popup window.
     fn hold_popups(&mut self) {
         for notification in self.queue.drain() {
-            if let Some(ui) = self.ui.as_mut() {
-                ui.unregister_image(&format!("popup-{}", notification.id));
-            }
             // Ongoing notifications are already in the store.
             let ongoing = notification.payload.lifecycle
                 == Some(cross_notifier_core::NotificationLifecycle::Ongoing)
@@ -578,19 +608,21 @@ impl App {
                 entry.last_error = None;
                 entry.server_calendars.clear();
             });
-            let handle = self._runtime.block_on(async {
-                client::spawn_client(
-                    srv.url.clone(),
-                    srv.secret.clone(),
-                    self.config.name.clone(),
-                    srv.label.clone(),
-                    self.event_proxy.clone(),
-                )
-            });
+            let handle = self.start_client(&srv);
             self.client_handles.push(handle);
             info!("Reconnecting {}", srv.url);
         }
         self.tray_dirty = true;
+    }
+
+    fn start_client(&self, srv: &config::Server) -> client::ClientHandle {
+        start_client(
+            &self._runtime,
+            srv,
+            &self.config.name,
+            &self.icons,
+            &self.event_proxy,
+        )
     }
 
     fn handle_notification(
@@ -603,6 +635,9 @@ impl App {
             "Notification from {}: {} - {}",
             server_label, payload.title, payload.message
         );
+        // Its icon was just written or refreshed in the cache; whatever
+        // happens to the notification, check later whether it is still used.
+        self.icons_dirty |= !payload.icon_id.is_empty();
 
         use cross_notifier_core::NotificationLifecycle;
         if payload.lifecycle == Some(NotificationLifecycle::Resolved) && !payload.id.is_empty() {
@@ -622,15 +657,17 @@ impl App {
                 .unwrap()
                 .has_ongoing(&server_key, &payload.id)
         {
-            let queue_updated = self
-                .queue
-                .update_by_key(
-                    &server_key,
-                    &payload.id,
-                    server_label.clone(),
-                    payload.clone(),
-                )
-                .is_some();
+            let updated = self.queue.update_by_key(
+                &server_key,
+                &payload.id,
+                server_label.clone(),
+                payload.clone(),
+            );
+            // The update may carry a different icon.
+            if let Some(id) = updated {
+                self.load_popup_icon(id);
+            }
+            let queue_updated = updated.is_some();
             let upsert = self.store.write().unwrap().upsert_ongoing(
                 payload.clone(),
                 server_key.clone(),
@@ -765,34 +802,8 @@ impl App {
             return;
         }
 
-        // Check if we need an async icon fetch before adding (borrows payload)
-        let icon_href = icon::needs_async_fetch(&payload).then(|| payload.icon_href.clone());
-        // Try synchronous icon loading (base64 or file path)
-        let icon_image = icon::resolve_sync(&payload);
         let id = self.queue.add(server_key, server_label, payload);
-
-        // Set the sync-loaded icon on the notification
-        if let Some(img) = icon_image {
-            self.upload_icon(id, img);
-        }
-
-        // Spawn async URL fetch if needed.
-        if let Some(url) = icon_href {
-            let proxy = self.event_proxy.clone();
-            self._runtime.spawn(async move {
-                match icon::load_from_url(&url).await {
-                    Ok(img) => {
-                        let _ = proxy.send_event(AppEvent::IconLoaded {
-                            notification_id: id,
-                            image: img,
-                        });
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to fetch icon from {}: {}", url, e);
-                    }
-                }
-            });
-        }
+        self.load_popup_icon(id);
 
         self.needs_redraw = true;
         self.tray_dirty = true;
@@ -805,13 +816,11 @@ impl App {
 
     fn resolve_ongoing_notification(&mut self, server_key: &str, server_id: &str) {
         let had_more = self.queue.len() > 1;
-        if let Some(notification) = self.queue.remove_by_key(server_key, server_id) {
-            if let Some(ui) = self.ui.as_mut() {
-                ui.unregister_image(&format!("popup-{}", notification.id));
-            }
-            if had_more && !self.queue.is_empty() {
-                self.dismiss_anim_start = Some(Instant::now());
-            }
+        if self.queue.remove_by_key(server_key, server_id).is_some()
+            && had_more
+            && !self.queue.is_empty()
+        {
+            self.dismiss_anim_start = Some(Instant::now());
         }
         self.store
             .write()
@@ -879,10 +888,6 @@ impl App {
         let had_more = self.queue.visible().len() > 1;
         if self.queue.dismiss(id).is_none() {
             return;
-        }
-        // Reclaim the card's icon atlas slot (no-op if it had none).
-        if let Some(ui) = self.ui.as_mut() {
-            ui.unregister_image(&format!("popup-{id}"));
         }
         info!("Dismissed notification {}", id);
         self.expand_t = 0.0; // reset expand for new topmost
@@ -1043,16 +1048,74 @@ impl App {
         });
     }
 
-    fn upload_icon(&mut self, notification_id: i64, image: image::RgbaImage) {
-        // Register the decoded icon in the shared atlas under a stable key; the
-        // popup draw path resolves it by name via `DrawList::icon`.
-        if let Some(ui) = self.ui.as_mut() {
-            ui.register_image(&format!("popup-{notification_id}"), &image);
-        }
+    /// Show toast `notification_id` with the icon its payload names in the
+    /// cache, or with none. The icon was read from its source when the
+    /// notification arrived (`IconCache::resolve`); this only loads the
+    /// small cached PNG.
+    fn load_popup_icon(&mut self, notification_id: i64) {
+        let Some(icon_id) = self
+            .queue
+            .get(notification_id)
+            .map(|n| n.payload.icon_id.clone())
+        else {
+            return;
+        };
+        let backing = self
+            .ui
+            .as_mut()
+            .and_then(|ui| ui.icon(&self.icons, &icon_id));
         if let Some(notification) = self.queue.get_mut(notification_id) {
-            notification.icon_backing = icon::backing(&image);
-            notification.icon = Some(image);
+            notification.icon = backing;
         }
+    }
+
+    /// Ids of every cached icon a toast or a stored notification uses.
+    fn icons_in_use(&self) -> HashSet<String> {
+        let mut keep: HashSet<String> = self
+            .store
+            .read()
+            .unwrap()
+            .list()
+            .iter()
+            .map(|n| n.payload.icon_id.clone())
+            .collect();
+        for toast in self.queue.visible() {
+            keep.extend(toast.arrivals().map(|(p, _)| p.icon_id.clone()));
+        }
+        keep.remove("");
+        keep
+    }
+
+    /// After notifications changed, drop icons none uses any more: from the
+    /// atlas straight away, and from disk at most once per
+    /// [`icon::SWEEP_GRACE`] (files newer than that are kept anyway, since
+    /// their notification may still be on its way here).
+    fn sweep_icons(&mut self) {
+        let mut keep = None;
+        if std::mem::take(&mut self.icons_dirty) {
+            let in_use = self.icons_in_use();
+            if let Some(ui) = self.ui.as_mut() {
+                ui.retain_icons(&in_use);
+            }
+            keep = Some(in_use);
+            self.icons_unswept = true;
+        }
+        let due = self
+            .last_icon_sweep
+            .is_none_or(|at| at.elapsed() >= icon::SWEEP_GRACE);
+        if !self.icons_unswept || !due {
+            return;
+        }
+        self.icons_unswept = false;
+        self.last_icon_sweep = Some(Instant::now());
+        let keep = keep.unwrap_or_else(|| self.icons_in_use());
+        let icons = self.icons.clone();
+        self._runtime.spawn_blocking(move || {
+            let removed = icons.sweep(&keep, icon::SWEEP_GRACE);
+            if removed > 0 {
+                info!("Removed {} unused icons", removed);
+            }
+        });
     }
 
     fn open_center(&mut self, event_loop: &ActiveEventLoop) {
@@ -1113,7 +1176,7 @@ impl App {
 
         // Register existing stored-notification icons into the shared atlas.
         if let Some(ui) = self.ui.as_mut() {
-            center.ensure_icons(&self.store, ui);
+            center.ensure_icons(&self.store, ui, &self.icons);
         }
 
         // Focus the window so Focused(false) fires on click-away
@@ -1157,8 +1220,8 @@ impl App {
         let dt = center.frame_dt();
 
         // Keep the shared atlas in sync with the store, then build the frame.
-        center.ensure_icons(&self.store, ui);
-        center.prune_icons(&self.store, ui);
+        center.ensure_icons(&self.store, ui, &self.icons);
+        center.prune_icons(&self.store);
 
         let theme = ui.theme.clone();
         list.clear();
@@ -1530,18 +1593,14 @@ impl App {
 
             // Spawn new clients. A server whose address can't be used
             // stays in the config so it can be fixed, but isn't connected.
-            for srv in self.config.servers.iter().filter(|s| connectable(s)) {
-                let handle = self._runtime.block_on(async {
-                    client::spawn_client(
-                        srv.url.clone(),
-                        srv.secret.clone(),
-                        self.config.name.clone(),
-                        srv.label.clone(),
-                        self.event_proxy.clone(),
-                    )
-                });
-                self.client_handles.push(handle);
-            }
+            let handles: Vec<_> = self
+                .config
+                .servers
+                .iter()
+                .filter(|s| connectable(s))
+                .map(|srv| self.start_client(srv))
+                .collect();
+            self.client_handles.extend(handles);
 
             info!("Reconnected {} servers", self.config.servers.len());
             self.tray_dirty = true;
@@ -1675,13 +1734,9 @@ impl App {
         // Prune expired notifications (respects expanded flag set above)
         let had_notifications = !self.queue.is_empty();
         let expired = self.queue.prune_expired();
-        // Reclaim atlas slots for expired cards, and move store-on-expire
-        // entries into the center *before* refreshing the tray so the dot
-        // reflects the post-prune store count.
+        // Move store-on-expire entries into the center *before* refreshing
+        // the tray so the dot reflects the post-prune store count.
         for expired_notif in &expired {
-            if let Some(ui) = self.ui.as_mut() {
-                ui.unregister_image(&format!("popup-{}", expired_notif.id));
-            }
             if expired_notif.payload.store_on_expire && expired_notif.payload.lifecycle.is_none() {
                 self.store_arrivals(expired_notif);
             }
@@ -2059,9 +2114,6 @@ impl ApplicationHandler<AppEvent> for App {
                     .queue
                     .remove_by_key(&server_key, &expired.notification_id)
                 {
-                    if let Some(ui) = self.ui.as_mut() {
-                        ui.unregister_image(&format!("popup-{}", notification.id));
-                    }
                     // Missed while on screen: keep it in the center, like a
                     // popup that expires on its own.
                     if !store_changed
@@ -2086,13 +2138,6 @@ impl ApplicationHandler<AppEvent> for App {
                         center.window.request_redraw();
                     }
                 }
-            }
-            AppEvent::IconLoaded {
-                notification_id,
-                image,
-            } => {
-                self.upload_icon(notification_id, image);
-                self.needs_redraw = true;
             }
             AppEvent::ToggleCenter => {
                 self.toggle_center(event_loop);
@@ -2193,7 +2238,10 @@ impl ApplicationHandler<AppEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // A timed Do Not Disturb may have run out since the last turn.
         self.sync_dnd();
+        // Whatever the tray counts changed, so may the icons in use.
+        self.icons_dirty |= self.tray_dirty;
         self.refresh_tray();
+        self.sweep_icons();
 
         // Center needs continuous redraw during its slide animation.
         // (Popup hover-expand and dismiss animations self-sustain: each

@@ -97,7 +97,8 @@ when the window is hidden.
 - `settings.rs` — settings form on gameui `UiContext` verbs (text_input /
   dropdown / checkbox / radio_group / number_input / scroll) over a `LayerStack`
   so dropdown option lists float in a popup layer; winit events feed `InputState`
-- `icon.rs` — base64/file/URL icon loading + decode to `RgbaImage`
+- `icon.rs` — `IconCache`: reads each notification's icon (base64 / file /
+  URL) on arrival and keeps it once on disk, named by the hash of its bytes
 - `sound.rs` — embedded sound playback (rodio)
 - `protocol.rs` — WebSocket message envelope types
 - `rules.rs` — notification rule matching
@@ -114,8 +115,18 @@ when the window is hidden.
 3. Daemon receives via WebSocket, enqueues an `AppEvent::Notification`, renders
    via wgpu.
 
-**Icon source priority:** `iconData` (base64) → `iconHref` (URL, server-side
-fetched) → `iconPath` (local path, daemon only).
+**Icon source priority:** `iconData` (base64) → `iconPath` (local path,
+daemon only) → `iconHref` (URL, server-side fetched, or by the daemon when it
+receives one).
+
+**Daemon icon cache:** as a notification arrives (in the WebSocket client and
+the local bridge, before `AppEvent::IncomingNotification`), `IconCache::resolve`
+reads its icon source afresh, since a file or URL can change. It stores a 64 px
+PNG under `icons/<sha256 of the source bytes>.png` in the config folder, and
+replaces the sources in the payload with `iconId`. The popup, the center and
+`GET /center` all draw from that file. The GPU atlas holds each distinct icon
+once (`UiHost::icon`). Files no notification uses are swept, after a 60 s
+grace period.
 
 **Auth:** shared secret via `Authorization: Bearer <secret>` for both HTTP and
 WebSocket connections.

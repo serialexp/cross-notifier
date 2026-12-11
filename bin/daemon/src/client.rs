@@ -13,6 +13,7 @@ use tracing::{error, info, warn};
 use winit::event_loop::EventLoopProxy;
 
 use crate::app::AppEvent;
+use crate::icon::IconCache;
 use crate::notification::NotificationPayload;
 use crate::protocol::{
     ActionMessage, ExpiredMessage, Message, MessageType, ResolvedMessage, ServerInfoMessage,
@@ -32,6 +33,7 @@ pub fn spawn_client(
     secret: String,
     client_name: String,
     server_label: String,
+    icons: IconCache,
     event_proxy: EventLoopProxy<AppEvent>,
 ) -> ClientHandle {
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
@@ -40,11 +42,14 @@ pub fn spawn_client(
 
     let server_key = url.clone();
     let handle = tokio::spawn(client_loop(
-        url,
-        secret,
-        client_name,
-        server_label.clone(),
-        event_proxy,
+        Server {
+            url,
+            secret,
+            client_name,
+            server_label,
+            icons,
+            event_proxy,
+        },
         shutdown_rx,
         action_rx,
         connected.clone(),
@@ -104,17 +109,28 @@ impl ClientHandle {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn client_loop(
+/// One server a client talks to, and where what it receives goes.
+struct Server {
     url: String,
     secret: String,
     client_name: String,
     server_label: String,
+    icons: IconCache,
     event_proxy: EventLoopProxy<AppEvent>,
+}
+
+async fn client_loop(
+    server: Server,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
     mut action_rx: mpsc::UnboundedReceiver<ActionMessage>,
     connected: Arc<AtomicBool>,
 ) {
+    let Server {
+        url,
+        server_label,
+        event_proxy,
+        ..
+    } = &server;
     let mut backoff = MIN_BACKOFF;
 
     loop {
@@ -123,37 +139,28 @@ async fn client_loop(
             return;
         }
 
-        let err_msg: Option<String> = match connect_and_run(
-            &url,
-            &secret,
-            &client_name,
-            &server_label,
-            &event_proxy,
-            &mut action_rx,
-            &connected,
-        )
-        .await
-        {
-            Ok(()) => {
-                info!("Disconnected from {}", server_label);
-                backoff = MIN_BACKOFF;
-                // Clean disconnect (server closed, shutdown, etc.) — no error to surface.
-                None
-            }
-            Err(e) => {
-                let formatted = format!("{:#}", e);
-                // Only a session that actually came up can be "lost"; a
-                // failed handshake on a retry is still a failure to connect.
-                let was_connected = connected.load(Ordering::Relaxed);
-                if was_connected {
-                    tokio::time::sleep(GRACE_PERIOD).await;
-                    warn!("Connection to {} lost: {}", server_label, formatted);
-                } else {
-                    warn!("Failed to connect to {}: {}", server_label, formatted);
+        let err_msg: Option<String> =
+            match connect_and_run(&server, &mut action_rx, &connected).await {
+                Ok(()) => {
+                    info!("Disconnected from {}", server_label);
+                    backoff = MIN_BACKOFF;
+                    // Clean disconnect (server closed, shutdown, etc.) — no error to surface.
+                    None
                 }
-                Some(formatted)
-            }
-        };
+                Err(e) => {
+                    let formatted = format!("{:#}", e);
+                    // Only a session that actually came up can be "lost"; a
+                    // failed handshake on a retry is still a failure to connect.
+                    let was_connected = connected.load(Ordering::Relaxed);
+                    if was_connected {
+                        tokio::time::sleep(GRACE_PERIOD).await;
+                        warn!("Connection to {} lost: {}", server_label, formatted);
+                    } else {
+                        warn!("Failed to connect to {}: {}", server_label, formatted);
+                    }
+                    Some(formatted)
+                }
+            };
 
         // Mark disconnected so queued actions fall back to local execution
         // until we reconnect.
@@ -177,15 +184,19 @@ async fn client_loop(
 }
 
 async fn connect_and_run(
-    url: &str,
-    secret: &str,
-    client_name: &str,
-    server_label: &str,
-    event_proxy: &EventLoopProxy<AppEvent>,
+    server: &Server,
     action_rx: &mut mpsc::UnboundedReceiver<ActionMessage>,
     connected: &AtomicBool,
 ) -> anyhow::Result<()> {
-    let server_url = url.to_string();
+    let Server {
+        url,
+        secret,
+        client_name,
+        server_label,
+        icons,
+        event_proxy,
+    } = server;
+    let server_url = url.clone();
     let request = handshake_request(url, secret, client_name)?;
     let (ws_stream, _) = tokio_tungstenite::connect_async(request)
         .await
@@ -208,7 +219,9 @@ async fn connect_and_run(
             msg = read.next() => {
                 match msg {
                     Some(Ok(tungstenite::Message::Text(text))) => {
-                        handle_message(&text, &server_url, server_label, event_proxy);
+                        // Awaited here, not spawned: notifications reach
+                        // the window in the order the server sent them.
+                        handle_message(&text, &server_url, server_label, icons, event_proxy).await;
                     }
                     Some(Ok(tungstenite::Message::Ping(data))) => {
                         let _ = write.send(tungstenite::Message::Pong(data)).await;
@@ -313,10 +326,11 @@ pub async fn test_connection(url: &str, secret: &str, client_name: &str) -> Resu
     }
 }
 
-fn handle_message(
+async fn handle_message(
     text: &str,
     server_url: &str,
     server_label: &str,
+    icons: &IconCache,
     event_proxy: &EventLoopProxy<AppEvent>,
 ) {
     let msg = match Message::decode(text) {
@@ -330,7 +344,8 @@ fn handle_message(
     match msg.msg_type {
         MessageType::Notification => {
             match serde_json::from_value::<NotificationPayload>(msg.data) {
-                Ok(payload) => {
+                Ok(mut payload) => {
+                    icons.resolve(&mut payload).await;
                     let _ = event_proxy.send_event(AppEvent::IncomingNotification {
                         server_key: server_url.to_string(),
                         server_label: server_label.to_string(),
